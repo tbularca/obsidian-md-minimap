@@ -1473,6 +1473,14 @@ function editorHeightAtLine(cm, linePos) {
 
 // Editing mode: the fractional source lines at the top and bottom of the tab (exact, see above)
 function editorViewport(cm) {
+  /* Run CodeMirror's pending measure before reading the scroll. 2026-12-02: the strip jittered while the note was resized. A resize
+     leaves a measure pending; lineBlockAtHeight runs it (readMeasured,
+     1.15.1 app.js), and that measure updates the line heights and moves
+     scrollTop to keep the top line in place. Read before it, scrollTop
+     was the old one while the heights were new: the top line came out
+     wrong on every frame with a measure pending. readMeasured is not in
+     CodeMirror's documented API, hence the check. */
+  if (typeof cm.readMeasured === "function") cm.readMeasured();
   const docTop = cm.scrollDOM.scrollTop - cm.contentDOM.offsetTop;
   return {
     top: editorLineAtHeight(cm, docTop),
@@ -1751,6 +1759,9 @@ class NoteMinimaps {
       stripClientTop: null, // the strip's top in the window (getBoundingClientRect), or null: measure on use (stripY)
       // Reading view's last exact viewport: { time, top, bottom, scrollTop } (readingViewport)
       trackSample: null,
+      // Reading view's last viewport with an exact top: { path, top, bottom }, held while a resize re-measures (readingExactViewport)
+      readingExact: null,
+      renderRedrawBooked: false, // a draw is booked for the end of the pending Reading view render (redrawAfterRender)
       trackRate: null, // source lines per scrolled px between the last two exact reads, or null
       settleTimer: null, // the exact read due once a light-mode scroll stops, or null
       cmDoc: cm?.state.doc ?? null, // the editor's document last seen, to spot a new note loaded (see the constructor)
@@ -2106,6 +2117,7 @@ class NoteMinimaps {
     if (exact || !last || now - last.time >= intervalMs) {
       const viewport = this.readingExactViewport(state);
       if (!viewport) return null;
+      if (viewport.held) return viewport; // not a new read: the estimates start from real ones only
       if (last) state.trackRate = trackedLinesPerPx(last, viewport.top, scrollTop) ?? state.trackRate;
       state.trackSample = { time: now, line: viewport.top, span: viewport.bottom - viewport.top, scrollTop };
       return viewport;
@@ -2120,16 +2132,53 @@ class NoteMinimaps {
   /* Reading view's exact top and bottom lines, or null before the renderer
      can tell. The bottom: from the sections (readingLineAtHeight), or the
      top plus the share of the note the tab shows when they are not
-     measured yet. */
+     measured yet.
+     While the renderer cannot tell the top line of a note it told before,
+     the last exact viewport is held, and the strip is drawn again when the
+     render ends. 2026-12-02: the strip jittered while a note in
+     Reading view was resized. A new width makes the renderer mark every
+     section unmeasured and render again (onResize: resetCompute, then
+     queueRender), and getScroll gives null until that render ends; the
+     preview view then scrolls back to the line it was on
+     (applyScrollDelayed), 1.15.1 app.js. In between, the scroll fraction
+     stood in, often far from that line, so each frame of a resize
+     switched between the two. Holding keeps the line Obsidian keeps. Not
+     while a note opens: openingStep waits for its first render itself. */
   readingExactViewport(state) {
     const lineCount = state.parsed.lines.length;
     const { scrollTop, clientHeight, scrollHeight } = state.previewEl;
-    const top = previewViewTop(state.renderer, lineCount);
+    const exactTop = rendererTopLine(state.renderer);
+    const held = state.readingExact;
+    const canHold = exactTop === null && state.opening === null && held?.path === state.path;
+    if (canHold && this.redrawAfterRender(state)) {
+      return { top: held.top, bottom: held.bottom, measured: true, held: true };
+    }
+    const top = exactTop ?? previewViewTop(state.renderer, lineCount);
     if (top === null) return null;
     const measuredBottom = readingLineAtHeight(state.renderer, scrollTop + clientHeight);
     const bottom = measuredBottom ?? top + (scrollHeight > 0 ? (clientHeight / scrollHeight) * lineCount : 0);
+    if (exactTop !== null) state.readingExact = { path: state.path, top, bottom };
     // measured: false when the bottom is the scroll-fraction stand-in (openingStep waits for the render then)
     return { top, bottom, measured: measuredBottom !== null };
+  }
+
+  /* Draw again once the pending Reading view render ends, booked once per
+     render (a resize asks every frame). false, and nothing booked, when no
+     render is pending or the renderer's internal rendered and onRendered
+     are missing: the caller then does not hold, so nothing waits on a
+     render that never comes. A resize always leaves one pending:
+     queueRender sets rendered to [] at once (1.15.1 app.js). */
+  redrawAfterRender(state) {
+    const renderer = state.renderer;
+    const renderPending = Array.isArray(renderer?.rendered) && typeof renderer.onRendered === "function";
+    if (!renderPending) return false;
+    if (state.renderRedrawBooked) return true;
+    state.renderRedrawBooked = true;
+    renderer.onRendered(() => {
+      state.renderRedrawBooked = false;
+      this.markChanged(state.view, false);
+    });
+    return true;
   }
 
   // Draw once more after intervalMs without a new estimate: that draw reads the line exactly
@@ -2162,12 +2211,20 @@ class NoteMinimaps {
     const targetTop = rowAtLine(rowStart, viewport?.top ?? 0) * MINIMAP_ROW_PX;
     const targetHeight = minimapFrameHeight(rowStart, viewport?.top ?? 0, viewport?.bottom ?? 0, height);
     const modeChanged = mode !== state.glideMode;
+    /* A new text or size, or a mode switch, moves the canvas at once, so
+       the frame snaps with it: top and height, and without its CSS
+       transition. 2026-12-02: the minimap jittered while a note was
+       resized. Each resize frame repainted the lines in place, while the
+       frame slid there over MINIMAP_FRAME_TRANSITION_MS and its height
+       glided for several frames more; the strip's offset is computed from
+       that height (minimapGeometryAt), so the lines kept moving after the
+       resize stopped. */
+    const snap = repaint || modeChanged;
     this.glide(state, targetTop, targetHeight, {
-      /* The top jumps on a new text or size, a mode switch, a drag; the
-         height on a mode switch; both while a new note opens, so it shows
-         with its own size, not the last note's growing into it */
-      jumpTop: repaint || modeChanged || !!dragged || opening,
-      jumpHeight: modeChanged || opening,
+      /* The top also jumps during a drag; both while a new note opens, so
+         it shows with its own size, not the last note's growing into it */
+      jumpTop: snap || !!dragged || opening,
+      jumpHeight: snap || opening,
       holdHeight: !!dragged, // under the pointer the frame keeps the size it was grabbed with
     });
     state.glideMode = mode;
@@ -2182,6 +2239,11 @@ class NoteMinimaps {
        fractions of a px without a new layout (the CSS gives the frame its
        own layer). */
     setStyle(frameEl, "display", hasView ? "" : "none");
+    /* Written with the transform it applies to: a transition takes its
+       duration from the style after the change (CSS Transitions 1), so
+       "none" here makes this move a snap; the next draw gives the CSS
+       transition back for the moves after it */
+    setStyle(frameEl, "transition", snap ? "none" : "");
     setStyle(frameEl, "transform", `translateY(${geometry.top}px)`);
     setStyle(frameEl, "height", `${geometry.height}px`);
 
