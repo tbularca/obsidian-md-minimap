@@ -2,7 +2,7 @@
 
 An Obsidian plugin that draws a minimap beside every note, on the left or the right, in editing and in Reading view. Each line of the note is a bar as long as the line; headings, code, quotes and callouts, and the frontmatter get their own colours from the theme. A frame covers the part of the note on screen.
 
-Until December 2026 the minimap was part of the Interface Tweaks plugin (up to 2.10.3); it now has its own plugin, with the same behaviour and the same settings keys. It works with or without [Interface Tweaks](../obsidian-interface-tweaks) and [Sire Tweaks](../obsidian-sire-tweaks).
+Until December 2026 the minimap was part of the Interface Tweaks plugin (up to 2.10.3); it now has its own plugin, with the same behaviour and the same settings keys. It works with or without [Interface Tweaks](../obsidian-interface-tweaks) and [Vault Tweaks](../obsidian-vault-tweaks).
 
 ## How to use it
 
