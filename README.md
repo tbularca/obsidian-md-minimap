@@ -34,6 +34,12 @@ How the minimap works, and which Obsidian internals it relies on, is explained a
 
 The plugin has no build step: `main.js` is the source. Settings are saved by Obsidian in `data.json` next to it, which this repository does not track.
 
+## Upgrading from Interface Tweaks 2.10.x
+
+Markdown Minimap reads only its own `data.json`, so the minimap settings saved by Interface Tweaks 2.10.x do not carry over: the plugin starts from its defaults. After the upgrade, set again in Settings > Markdown Minimap the toggle Minimap for notes and, under it, Side, Strip width, Minimap text opacity, Marker strength and Reading view tracking. Notes whose minimap you had hidden show it again; hide it once more with the list button in the tab header.
+
+The old values stay in Interface Tweaks' `data.json`, unused by Interface Tweaks 3.x: the keys `noteMinimap`, `minimapSide`, `minimapWidth`, `minimapTextOpacity`, `minimapMarkerStrength`, `minimapTrackingLightness`, and the list `noteState.minimapHidden`.
+
 ## Where it is developed
 
 The plugin is developed inside the vault, in `.obsidian/plugins/obsidian-md-minimap/`. This repository is a copy synced from there; changes made here directly are overwritten by the next sync.
