@@ -1,0 +1,5 @@
+# Obsidian's saved settings for this plugin: personal, not tracked
+data.json
+
+# The gjs tests (tests/run_tests.sh): kept beside the code, not tracked (2026-12-02)
+tests/
