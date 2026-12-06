@@ -46,6 +46,12 @@
    (1.0.0 -> 1.1.0), only the patch number when it holds fixes alone
    (1.1.0 -> 1.1.1). */
 const { Plugin, PluginSettingTab, Setting, MarkdownView, Notice, Modal, SearchComponent } = require("obsidian");
+/* Obsidian's own MathJax, for $...$ in the minimap's heading label
+   (2026-12-06): renderMath(source, display) returns the rendered
+   element and finishRenderMath() completes the render; both are in the
+   obsidian module's exports (1.15.1 app.js). If an update drops them, the
+   label shows the TeX source between $ signs and nothing else breaks. */
+const { renderMath, finishRenderMath } = require("obsidian");
 // CodeMirror 6, the editor's own copy: Obsidian 1.15.1 resolves these names for plugins (app.js module map)
 const { EditorView } = require("@codemirror/view");
 /* The editor's folded ranges (folded headings and lists), for the minimap.
@@ -1056,10 +1062,12 @@ module.exports = class MarkdownMinimap extends Plugin {
    %% comments in Reading view) take no rows on the strip, so the strip
    matches the screen (NoteMinimaps.applyLayout). When the note is taller
    than the strip, the strip scrolls with the note (as in VS Code), so the
-   frame always stays on it. A click centres the frame on the pointer;
-   dragging moves the frame, and the note with it; the wheel over the strip
-   scrolls the note. A label beside the strip names the heading above the
-   pointer, and in editing mode a bar marks the text cursor's line.
+   frame always stays on it. A click off the frame brings the line drawn
+   under the pointer to the top of the tab; dragging the frame moves the
+   note with it; the wheel over the strip scrolls the note. A label beside
+   the strip names the heading above the line drawn under the pointer, the
+   place a click goes to (lineUnderPointer), and in editing mode a bar
+   marks the text cursor's line.
 
    Place: the strip sits in the view's container (.workspace-leaf-content,
    position: relative in Obsidian 1.15.1 app.css), at the top and height of
@@ -1324,6 +1332,37 @@ function headingAbove(headings, linePos) {
   return found;
 }
 
+// Inline math in a heading: $...$ on one line, not an escaped \$
+const MINIMAP_INLINE_MATH = /(?<!\\)\$([^$\n]+?)(?<!\\)\$/g;
+
+/* A heading's text as the label shows it (2026-12-06: the label
+   showed "$O(\log n)$" raw): a list of parts, { math: true, text: TeX }
+   for each $...$ and { math: false, text } for the text between, with the
+   Markdown marks a heading may carry taken off: [[note|alias]] -> alias,
+   [[note]] -> note, [text](url) -> text, **bold** / __bold__ / *italic* ->
+   the words, `code` -> the code, and a backslash escape (\#, \$) -> the
+   character. Single underscores stay: they are common in identifiers. */
+function headingSegments(text) {
+  const plain = (source) =>
+    source
+      .replace(/\[\[[^\]|]*\|([^\]]*)\]\]/g, "$1")
+      .replace(/\[\[([^\]]*)\]\]/g, "$1")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/(\*\*|__)(.+?)\1/g, "$2")
+      .replace(/\*(.+?)\*/g, "$1")
+      .replace(/`([^`]*)`/g, "$1")
+      .replace(/\\([\\`*_{}\[\]()#+\-.!$])/g, "$1");
+  const parts = [];
+  let last = 0;
+  for (const match of text.matchAll(MINIMAP_INLINE_MATH)) {
+    if (match.index > last) parts.push({ math: false, text: plain(text.slice(last, match.index)) });
+    parts.push({ math: true, text: match[1] });
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) parts.push({ math: false, text: plain(text.slice(last)) });
+  return parts;
+}
+
 /* A position in the note as a fractional source line (12.5 = halfway
    through the 13th line, 0-based 12) -> a fractional row of the strip */
 function rowAtLine(rowStart, linePos) {
@@ -1448,6 +1487,15 @@ function dragGeometry(rowStart, frameTop, frameHeight, stripHeight) {
   const fraction = clamp(frameTop / stripTravel, 0, 1);
   const overflow = Math.max(totalPx - stripHeight, 0);
   return { offset: fraction * overflow, top: fraction * stripTravel, height: frameHeight };
+}
+
+/* The line drawn under the pointer at height y (CSS px from the strip's
+   top), with the strip's content scrolled up by offset. The hover label
+   names the heading above it, and a press off the frame scrolls the note
+   to it, so the label, the bars under the pointer and the click agree
+   (2026-12-06, ticket #95). */
+function lineUnderPointer(rowStart, y, offset) {
+  return lineAtRow(rowStart, (y + offset) / MINIMAP_ROW_PX);
 }
 
 // A height in the editor's document (px from its first line) -> a fractional source line
@@ -1751,6 +1799,8 @@ class NoteMinimaps {
       padding: { start: view.contentEl.style.paddingInlineStart, end: view.contentEl.style.paddingInlineEnd },
       path: null, // the note whose lines are parsed
       parsed: null, // parseMinimap() of its text
+      labelText: null, // the heading the label shows now (see showLabel)
+      labelCache: new Map(), // heading text -> its rendered label content, emptied on a new parse
       emptyReads: 0, // reads in a row that found "" in a non-empty file (see readText)
       text: null, // the text parsed last, so an unchanged read is skipped (see readText)
       geometry: null, // the strip's offset and frame as last drawn; null without a frame
@@ -1887,6 +1937,8 @@ class NoteMinimaps {
     state.path = path;
     state.text = text;
     state.parsed = parseMinimap(text);
+    state.labelCache.clear(); // the headings may have changed
+    state.labelText = null;
     if (otherNote) state.calloutFolds.clear(); // those were another note's callouts
     state.hiddenKey = ""; // the new parse shows every line: lay it out again
     this.scanCallouts(state, this.modeOf(state));
@@ -2462,24 +2514,29 @@ class NoteMinimaps {
     return event.clientY - state.stripClientTop;
   }
 
-  /* Press on the frame: start dragging it from where it was grabbed. Press
-     elsewhere: centre the frame on the pointer at once and keep dragging
-     from its middle. 2026-12-02: the press used to scroll to the line
-     drawn under the pointer; in a note longer than the strip, the strip
-     shows only the part around the frame, so each click moved the note by
-     at most one strip of lines. Now a press and a drag share one mapping
-     (the strip's height stands for the whole note, like a scrollbar), so a
-     click reaches any part of the note and the first move does not jump. */
+  /* Press on the frame: start dragging it from where it was grabbed (the
+     strip's height stands for the whole note, like a scrollbar). Press
+     elsewhere: the note jumps so the line drawn under the pointer, the one
+     the hover label named, is at the top of the tab; no drag follows.
+     History: until 2026-12-02 a press scrolled to the drawn line; 2026-12-02, made it centre the frame with the scrollbar mapping, to
+     reach any part of the note in one click; 2026-12-06 (ticket
+     #95): that click landed far from the heading the label named (hover at
+     300 px on a 1000-line note: label line 100, click line 485), so a
+     click goes to the drawn line again, and dragging the frame or the
+     wheel reaches the rest of the note. */
   onPointerDown(state, event) {
     if (event.button !== 0 || !state.geometry) return;
     event.preventDefault(); // no text selection, no focus taken from the editor
     const y = this.stripY(state, event, true);
-    const { top, height } = state.geometry;
+    const { top, height, offset } = state.geometry;
     const onFrame = y >= top && y <= top + height;
-    const grab = onFrame ? y - top : height / 2;
-    state.drag = { grab, height, frameTop: top };
+    if (!onFrame) {
+      this.scrollToLine(state, lineUnderPointer(state.parsed.rowStart, y, offset));
+      this.markChanged(state.view, false);
+      return;
+    }
+    state.drag = { grab: y - top, height, frameTop: top };
     state.stripEl.classList.add(MINIMAP_DRAGGING_CLASS);
-    if (!onFrame) this.dragTo(state, y);
     // Moves outside the strip keep coming here until the button is released (MDN: setPointerCapture)
     state.stripEl.setPointerCapture(event.pointerId);
   }
@@ -2536,20 +2593,51 @@ class NoteMinimaps {
   }
 
   /* The label beside the strip: the last heading at or above the line
-     under the pointer, so a click's target is known before the click.
-     Hidden above the first heading. Its top is the pointer's height; the
-     CSS puts it beside the strip and centres it on that height. */
+     drawn under the pointer (lineUnderPointer), the line a click there
+     scrolls to, so a click's target is known before the click. Hidden above the first heading. Its top is
+     the pointer's height; the CSS puts it beside the strip and centres it
+     on that height. */
   showLabel(state, y) {
     const { labelEl, geometry, parsed } = state;
-    const line = lineAtRow(parsed.rowStart, (y + geometry.offset) / MINIMAP_ROW_PX);
+    const line = lineUnderPointer(parsed.rowStart, y, geometry.offset);
     const text = headingAbove(parsed.headings, line);
     if (text === null) {
       this.hideLabel(state);
       return;
     }
-    if (labelEl.textContent !== text) labelEl.textContent = text;
+    if (state.labelText !== text) {
+      state.labelText = text;
+      labelEl.replaceChildren(this.labelContent(state, text));
+    }
     labelEl.style.top = `${state.size.top + clamp(y, 0, state.size.height)}px`;
     labelEl.classList.add(MINIMAP_LABEL_SHOWN_CLASS);
+  }
+
+  /* The label's content for one heading: its text with the Markdown marks
+     off and each $...$ rendered by Obsidian's MathJax (headingSegments).
+     Rendered once per heading and kept in state.labelCache, so moving the
+     pointer over the strip never renders the same heading twice; a node
+     put back with replaceChildren moves, so one copy is enough. */
+  labelContent(state, text) {
+    const cached = state.labelCache.get(text);
+    if (cached) return cached;
+    const content = state.win.document.createElement("span");
+    let renderedMath = false;
+    for (const part of headingSegments(text)) {
+      if (part.math && typeof renderMath === "function") {
+        try {
+          content.append(renderMath(part.text, false));
+          renderedMath = true;
+          continue;
+        } catch (error) {
+          // TeX MathJax cannot read: show the source as written below
+        }
+      }
+      content.append(part.math ? `$${part.text}$` : part.text);
+    }
+    if (renderedMath && typeof finishRenderMath === "function") finishRenderMath();
+    state.labelCache.set(text, content);
+    return content;
   }
 
   hideLabel(state) {
