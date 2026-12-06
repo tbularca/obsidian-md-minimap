@@ -4,6 +4,6 @@
   "version": "1.0.2",
   "minAppVersion": "1.5.0",
   "description": "A minimap beside every note, with a frame over the part in view; click, drag or scroll it to move through the note. Version 1.0.2.",
-  "author": "Tudor",
+  "author": "Tudor Bularca",
   "isDesktopOnly": false
 }
