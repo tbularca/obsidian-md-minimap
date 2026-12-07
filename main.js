@@ -1063,7 +1063,7 @@ module.exports = class MarkdownMinimap extends Plugin {
    matches the screen (NoteMinimaps.applyLayout). When the note is taller
    than the strip, the strip scrolls with the note (as in VS Code), so the
    frame always stays on it. A click off the frame brings the line drawn
-   under the pointer to the top of the tab; dragging the frame moves the
+   under the pointer to the middle of the tab; dragging the frame moves the
    note with it; the wheel over the strip scrolls the note. A label beside
    the strip names the heading above the line drawn under the pointer, the
    place a click goes to (lineUnderPointer), and in editing mode a bar
@@ -1492,8 +1492,8 @@ function dragGeometry(rowStart, frameTop, frameHeight, stripHeight) {
 /* The line drawn under the pointer at height y (CSS px from the strip's
    top), with the strip's content scrolled up by offset. The hover label
    names the heading above it, and a press off the frame scrolls the note
-   to it, so the label, the bars under the pointer and the click agree
-   (2026-12-06, ticket #95). */
+   to put it mid-tab, so the label, the bars under the pointer and the
+   click agree (2026-12-06, ticket #95). */
 function lineUnderPointer(rowStart, y, offset) {
   return lineAtRow(rowStart, (y + offset) / MINIMAP_ROW_PX);
 }
@@ -2517,13 +2517,15 @@ class NoteMinimaps {
   /* Press on the frame: start dragging it from where it was grabbed (the
      strip's height stands for the whole note, like a scrollbar). Press
      elsewhere: the note jumps so the line drawn under the pointer, the one
-     the hover label named, is at the top of the tab; no drag follows.
+     the hover label named, is about in the middle of the tab; no drag
+     follows.
      History: until 2026-12-02 a press scrolled to the drawn line; 2026-12-02, made it centre the frame with the scrollbar mapping, to
      reach any part of the note in one click; 2026-12-06 (ticket
      #95): that click landed far from the heading the label named (hover at
      300 px on a 1000-line note: label line 100, click line 485), so a
      click goes to the drawn line again, and dragging the frame or the
-     wheel reaches the rest of the note. */
+     wheel reaches the rest of the note. 2026-12-07: the drawn line
+     lands mid-tab instead of at the top, so the text around it shows. */
   onPointerDown(state, event) {
     if (event.button !== 0 || !state.geometry) return;
     event.preventDefault(); // no text selection, no focus taken from the editor
@@ -2531,7 +2533,12 @@ class NoteMinimaps {
     const { top, height, offset } = state.geometry;
     const onFrame = y >= top && y <= top + height;
     if (!onFrame) {
-      this.scrollToLine(state, lineUnderPointer(state.parsed.rowStart, y, offset));
+      /* The frame's height is the rows on screen, so the top line sits
+         half a frame above the clicked one. Approximate: the frame never
+         goes below MINIMAP_FRAME_MIN_PX, and near the note's top
+         lineAtRow clamps to the first line. */
+      const topY = y - height / 2;
+      this.scrollToLine(state, lineUnderPointer(state.parsed.rowStart, topY, offset));
       this.markChanged(state.view, false);
       return;
     }
