@@ -1147,6 +1147,9 @@ const MINIMAP_DRAGGING_CLASS = "interface-tweaks-minimap-dragging"; // frame hel
 const MINIMAP_OPENING_CLASS = "interface-tweaks-minimap-opening"; // a new note: frame hidden until placed (openingStep)
 // px per line for a wheel that reports lines (deltaMode 1); a chosen value, one wheel line of text
 const MINIMAP_WHEEL_LINE_PX = 40;
+// Wheel over the strip moves the note this many times farther than over the note itself
+// (2026-12-09: "make scrolling on the minimap itself a bit faster"; was 1)
+const MINIMAP_WHEEL_SPEED = 2;
 // Time constant of the frame's glide (glideStep): 95% of the way in 210 ms (2026-12-02: was 50, smoother)
 const MINIMAP_GLIDE_MS = 70;
 const MINIMAP_GLIDE_SNAP_PX = 0.5; // closer than this, the glide ends on its target
@@ -2616,7 +2619,7 @@ class NoteMinimaps {
     event.preventDefault();
     const scrollEl = this.scrollerOf(state, mode);
     const unitPx = [1, MINIMAP_WHEEL_LINE_PX, scrollEl.clientHeight][event.deltaMode] ?? 1;
-    scrollEl.scrollTop += event.deltaY * unitPx;
+    scrollEl.scrollTop += event.deltaY * unitPx * MINIMAP_WHEEL_SPEED;
   }
 
   /* The label beside the strip: the last heading at or above the line
