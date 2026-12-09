@@ -9,7 +9,7 @@ Until December 2026 the minimap was part of the Interface Tweaks plugin (up to 2
 - Click or drag the strip, or scroll the wheel over it, to move through the note.
 - Hovering the strip names the heading there.
 - The list button in the tab header, or the command Markdown Minimap: Toggle minimap, shows or hides the strip for that note. The choice is remembered after a restart.
-- Lines the note does not show (a collapsed callout's body, a folded heading or list, `%%` comments in Reading view) take no room on the strip.
+- Lines the note does not show (a collapsed callout's body, a folded heading or list, the frontmatter under a collapsed Properties block, `%%` comments in Reading view) take no room on the strip; a collapsed Properties block keeps one row.
 
 ## Settings
 

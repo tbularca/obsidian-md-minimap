@@ -1058,7 +1058,8 @@ module.exports = class MarkdownMinimap extends Plugin {
    covers the lines on screen, from the top line to the bottom one
    (minimapFrameHeight), and glides to a new place or size; a note just
    opened in the tab shows its frame only once in place (openingStep). Lines the note
-   does not show (a collapsed callout's body, a folded heading or list,
+   does not show (a collapsed callout's body, a folded heading or list, the
+   frontmatter under a collapsed Properties block, which keeps one row,
    %% comments in Reading view) take no rows on the strip, so the strip
    matches the screen (NoteMinimaps.applyLayout). When the note is taller
    than the strip, the strip scrolls with the note (as in VS Code), so the
@@ -1290,6 +1291,15 @@ function minimapCallouts(sources, kinds) {
 /* The lines of %% comments outside code and frontmatter: a line that is
    only %% opens or closes a block; a line that starts and ends with %% is
    a comment by itself. */
+/* The frontmatter lines a collapsed Properties block hides: all but the
+   first, whose row stays for the block's heading, the one line the note
+   still shows there (NoteMinimaps.propertiesCollapsed). */
+function collapsedFrontmatterLines(lines) {
+  const hidden = [];
+  for (let index = 1; index < lines.length && lines[index].kind === "frontmatter"; index++) hidden.push(index);
+  return lines[0]?.kind === "frontmatter" ? hidden : [];
+}
+
 function minimapCommentLines(sources, kinds) {
   const comment = [];
   let inside = false;
@@ -2018,6 +2028,7 @@ class NoteMinimaps {
     const { parsed } = state;
     if (mode === "preview" || this.isLivePreview(state, mode)) {
       add(collapsedCalloutLines(parsed.callouts, (callout) => this.calloutCollapsed(state, callout)));
+      if (this.propertiesCollapsed(state)) add(collapsedFrontmatterLines(parsed.lines));
     }
     if (mode === "preview") {
       add(parsed.commentLines);
@@ -2025,6 +2036,15 @@ class NoteMinimaps {
     }
     if (mode === "source") add(this.editorFoldedLines(state));
     return hidden;
+  }
+
+  /* Whether the note's Properties block is folded to its heading (2026-12-09). A Markdown view keeps the block's editor as
+     view.metadataEditor, whose collapsed field setCollapse sets (1.15.1
+     app.js); the container's is-collapsed class changes with it, which
+     foldObserver already sees, so a fold relays the strip out. Internal:
+     a renamed field reads as not collapsed. */
+  propertiesCollapsed(state) {
+    return state.view.metadataEditor?.collapsed === true;
   }
 
   // Live Preview, not plain Source mode: CodeMirror's container has is-live-preview (1.15.1 app.css)
