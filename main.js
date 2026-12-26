@@ -11,8 +11,8 @@
    vault's .verificare/plugin_shared_check.py checks.
    Since 2026-12-26 there is a fourth, obsidian-3d-graph (3D Graph):
    the graph view tweak Interface Tweaks 3.5.0 held.
-   This plugin is the note minimap of Interface Tweaks 2.10.3, unchanged in
-   behaviour; its saved settings keep their keys.
+   This plugin started as the note minimap of Interface Tweaks 2.10.3; the
+   settings it had there keep their keys.
 
    How the toggle works: CSS_NOTE_MINIMAP is a <style> element, present in
    the page only while the toggle is on, rebuilt from the settings on every
@@ -30,11 +30,20 @@
    shows; a click or a drag on it scrolls the note, and a button in the tab
    header shows or hides it; details above class NoteMinimaps.
 
+   Figures in the minimap (2026-12-26, ticket #176): each SVG figure
+   of the note as a faint block with a coloured edge on its left, with its
+   own toggle and an opacity slider; details above MINIMAP_BLOCK_COLOR.
+
+   Colors (2026-12-26): every part of the minimap can get another
+   color, in the Colors tab of the settings (MinimapSettingTab); details
+   above MINIMAP_COLOR_PARTS.
+
    ## Files and checking a change
 
    Settings are read and written with loadData() / saveData(): the file
    data.json beside this one. The settings keys are the `key` fields of the
-   GROUPS table.
+   GROUPS table, minimapColors (MINIMAP_COLOR_PARTS) and noteState
+   (NoteFlags).
 
    There is no node on this machine. `gjs main.js` parses the whole file
    before running it: a SyntaxError means broken code, while
@@ -726,6 +735,126 @@ class TweaksSettingTab extends PluginSettingTab {
 }
 // ---- end shared: settings-tab ----
 
+/* Figures in the minimap (2026-12-26, ticket #176): a line that
+   embeds an SVG figure is drawn as a flat block with an edge on its left,
+   like a callout, MINIMAP_BLOCK_ROWS rows tall. Its look, chosen by the owner
+   from four live previews, all in one place. The Figure opacity slider is
+   the edge's opacity; the block's is MINIMAP_BLOCK_FILL_SHARE of it (0.4
+   and 0.044 at the default; 2026-12-26: fainter than the preview,
+   which had 0.5). */
+const MINIMAP_BLOCK_COLOR = "var(--text-normal)";
+const MINIMAP_BLOCK_EDGE_COLOR = "color-mix(in srgb, var(--color-cyan) 55%, var(--text-normal))";
+const MINIMAP_BLOCK_FILL_SHARE = 0.11;
+const MINIMAP_BLOCK_OPACITY_PCT = 40; // the slider's default
+
+/* The colors of the minimap's parts (2026-12-26: "all the colors of
+   the minimap, with some standard colors, the main accent of obsidian or
+   adding custom ones"). settings.minimapColors holds the parts that are not
+   on their default: part id -> a name of MINIMAP_COLOR_PRESETS or
+   "#rrggbb"; anything else in it counts as the default (minimapColorChoice).
+   A color replaces only the hue: each part keeps its opacity and size.
+
+   A part: id; name and short, the texts of its row; desc, more to say, for
+   the info button; css, its default color (all variables checked in 1.15.1
+   app.css); fallback, instead of css in a theme without its variables;
+   figures: only drawn while figures are on; isElement: an element, colored
+   in CSS_NOTE_MINIMAP, while the others are drawn on the strip's canvas,
+   which needs resolved colors (NoteMinimaps.partColors). */
+const MINIMAP_COLOR_PARTS = [
+  { id: "text", name: "Text", short: "The bars of plain text.", css: "var(--text-normal)" },
+  { id: "heading", name: "Headings", short: "The bars of headings.", css: "var(--text-accent)" },
+  { id: "code", name: "Code", short: "The bars in code blocks.", css: "var(--code-normal)" },
+  { id: "codeBand", name: "Code background", short: "The band behind code blocks.", css: "var(--code-background)" },
+  {
+    id: "quote",
+    name: "Quotes and callouts",
+    short: "The bars and the left edge.",
+    desc: ["The bars of quotes and callouts and the edge on their left change together."],
+    css: "var(--blockquote-border-color)",
+  },
+  { id: "frontmatter", name: "Frontmatter", short: "The bars of the note's properties.", css: "var(--text-faint)" },
+  {
+    id: "figureEdge",
+    name: "Figure edge",
+    short: "The edge on the left of a figure.",
+    css: MINIMAP_BLOCK_EDGE_COLOR,
+    fallback: MINIMAP_BLOCK_COLOR,
+    figures: true,
+  },
+  {
+    id: "figureBlock",
+    name: "Figure block",
+    short: "The faint block of a figure.",
+    desc: ["Its strength follows the Figure opacity slider and stays much fainter than the edge."],
+    css: MINIMAP_BLOCK_COLOR,
+    figures: true,
+  },
+  {
+    id: "frame",
+    name: "Frame",
+    short: "The frame over the part in view.",
+    desc: ["The border and the fill change together.", "Their strength stays with the Marker strength slider."],
+    css: "var(--interactive-accent)",
+    isElement: true,
+  },
+  {
+    id: "cursor",
+    name: "Text cursor",
+    short: "The line of the text cursor, while editing.",
+    css: "var(--text-accent)",
+    isElement: true,
+  },
+];
+// The choices beside "Default" and "Custom...": the theme's own colors, so they follow light and dark mode
+const MINIMAP_COLOR_PRESETS = {
+  accent: { name: "Obsidian accent", css: "var(--interactive-accent)" },
+  red: { name: "Red", css: "var(--color-red)" },
+  orange: { name: "Orange", css: "var(--color-orange)" },
+  yellow: { name: "Yellow", css: "var(--color-yellow)" },
+  green: { name: "Green", css: "var(--color-green)" },
+  cyan: { name: "Cyan", css: "var(--color-cyan)" },
+  blue: { name: "Blue", css: "var(--color-blue)" },
+  purple: { name: "Purple", css: "var(--color-purple)" },
+  pink: { name: "Pink", css: "var(--color-pink)" },
+  gray: { name: "Gray", css: "var(--text-muted)" },
+};
+const MINIMAP_CUSTOM_COLOR = /^#[0-9a-f]{6}$/i; // what a color input gives (MDN: input type="color")
+
+// A part's saved choice, a preset's name or "#rrggbb"; null: its default, also for anything not valid
+function minimapColorChoice(saved, partId) {
+  const choice = saved?.[partId];
+  if (typeof choice !== "string") return null;
+  return Object.hasOwn(MINIMAP_COLOR_PRESETS, choice) || MINIMAP_CUSTOM_COLOR.test(choice) ? choice : null;
+}
+
+// The saved colors with one part changed (choice null: back to its default); undefined when every part is on its default
+function minimapColorsWith(saved, partId, choice) {
+  const choices = MINIMAP_COLOR_PARTS.map(({ id }) => [id, id === partId ? choice : minimapColorChoice(saved, id)]);
+  const changed = choices.filter(([, value]) => value !== null);
+  return changed.length > 0 ? Object.fromEntries(changed) : undefined;
+}
+
+// A part's color as CSS, with the theme's variables in it
+function minimapColorCss(part, saved) {
+  const choice = minimapColorChoice(saved, part.id);
+  if (choice === null) return part.css;
+  return MINIMAP_COLOR_PRESETS[choice]?.css ?? choice;
+}
+
+/* The same for a canvas, which knows no variables: each one replaced by
+   readVariable(name). When the theme lacks one, the part's default color,
+   then its fallback; "" when that is missing too. */
+function minimapCanvasColor(part, saved, readVariable) {
+  for (const css of [minimapColorCss(part, saved), part.css, part.fallback]) {
+    if (!css) continue;
+    const names = [...css.matchAll(/var\((--[\w-]+)\)/g)].map((match) => match[1]);
+    const values = names.map(readVariable);
+    if (values.some((value) => value === "")) continue;
+    return names.reduce((text, name, index) => text.replace(`var(${name})`, () => values[index]), css);
+  }
+  return "";
+}
+
 /* Minimap for notes (2026-12-01): the look of the strip class NoteMinimaps
    (end of file) puts on the left or right of a note tab (the Side setting,
    2026-12-01). Its top and height come from the code (those of the
@@ -736,6 +865,12 @@ class TweaksSettingTab extends PluginSettingTab {
 const CSS_NOTE_MINIMAP = (settings) => {
   const look = viewportMarkerLook(settings.minimapMarkerStrength);
   const right = settings.minimapSide === "right";
+  const cssOf = (partId) => minimapColorCss(MINIMAP_COLOR_PARTS.find(({ id }) => id === partId), settings.minimapColors);
+  /* The frame's rules (shared code) use --interactive-accent, so another
+     color is set as that variable on the frame alone. Never as itself: a
+     variable that refers to itself has no value (CSS Variables 1). */
+  const frameColor = cssOf("frame");
+  const frameAccent = frameColor === "var(--interactive-accent)" ? "" : `--interactive-accent: ${frameColor};\n  `;
   return `
 .interface-tweaks-minimap {
   position: absolute;
@@ -778,7 +913,7 @@ const CSS_NOTE_MINIMAP = (settings) => {
   box-sizing: border-box;
   pointer-events: none;
   opacity: ${look.opacity};
-  ${viewportFrameRules(look)}
+  ${frameAccent}${viewportFrameRules(look)}
 }
 
 .interface-tweaks-minimap {
@@ -815,7 +950,7 @@ const CSS_NOTE_MINIMAP = (settings) => {
   right: 0;
   min-height: 2px;
   pointer-events: none;
-  background-color: var(--text-accent);
+  background-color: ${cssOf("cursor")};
   opacity: 0.35;
 }
 
@@ -844,6 +979,10 @@ const CSS_NOTE_MINIMAP = (settings) => {
 }
 `;
 };
+
+const COLORS_GROUP = "Colors"; // the settings tab of MinimapSettingTab
+const MINIMAP_SWATCH_SIZE = "18px"; // the color square of a row in it
+const MINIMAP_PICKER_START = "#888888"; // a color picker's start when the part's color cannot be read
 
 const GROUPS = [
   {
@@ -939,8 +1078,36 @@ const GROUPS = [
           },
         ],
       },
+      // An item of its own: the framework has no toggle under a toggle (subSettings)
+      {
+        key: "minimapFigures",
+        name: "Figures in the minimap",
+        short: "Each SVG figure of the note as a faint block with a colored edge.",
+        desc: [
+          "Each embedded SVG figure of the vault shows on the strip, where the note has it, as a faint block as wide as the text, with a colored edge on its left.",
+          "",
+          "Off:",
+          "The line of a figure is drawn as a line of text.",
+          "",
+          "Works while Minimap for notes is on.",
+        ],
+        sliders: [
+          {
+            key: "minimapFigureOpacity",
+            name: "Figure opacity",
+            unit: "%",
+            min: 10,
+            max: 100,
+            step: 5,
+            default: MINIMAP_BLOCK_OPACITY_PCT,
+            desc: ["How strongly the edge is drawn; the block follows it, much fainter.", "The text opacity slider does not change them."],
+          },
+        ],
+      },
     ],
   },
+  // A tab with no items: MinimapSettingTab draws its rows, since the framework has no color rows
+  { name: COLORS_GROUP, items: [] },
 ];
 
 const ITEMS = GROUPS.flatMap((group) => group.items);
@@ -957,7 +1124,150 @@ const STYLE_ID_PREFIX = "obsidian-md-minimap-"; // id of a tweak's <style> = pre
 
 // The warning in the reset-all modal (ResetAllModal, settings-tab block)
 const RESET_ALL_TEXT =
-  "Every toggle, slider and dropdown of the minimap goes back to its default; notes whose minimap is hidden stay hidden. This cannot be undone.";
+  "Every toggle, slider, dropdown and color of the minimap goes back to its default; notes whose minimap is hidden stay hidden. This cannot be undone.";
+
+/* The settings tab with the Colors tab (2026-12-26): one row per
+   part of the minimap (MINIMAP_COLOR_PARTS), with its color, a choice and,
+   when it is not on its default, a reset button. A search finds the rows
+   too. */
+class MinimapSettingTab extends TweaksSettingTab {
+  drawBody() {
+    this.colorDropdowns = new Map(); // part id -> the <select> of its row, as drawn now
+    super.drawBody();
+    if (!this.query.trim() && GROUPS[this.activeGroup].name === COLORS_GROUP) this.drawColors();
+  }
+
+  drawSearchResults(query) {
+    const parts = this.colorParts().filter(({ name }) => `${COLORS_GROUP} ${name}`.toLowerCase().includes(query));
+    const othersFound = GROUPS.some((group) => group.items.some((item) => itemMatches(group, item, query)));
+    // With color rows alone found, the shared part would say that nothing matches
+    if (othersFound || parts.length === 0) super.drawSearchResults(query);
+    if (parts.length === 0) return;
+    new Setting(this.itemsEl).setName(COLORS_GROUP).setHeading();
+    for (const part of parts) this.addColorRow(part);
+  }
+
+  // The parts the strip shows with the settings as they are
+  colorParts() {
+    const { noteMinimap, minimapFigures } = this.plugin.settings;
+    return noteMinimap ? MINIMAP_COLOR_PARTS.filter((part) => minimapFigures || !part.figures) : [];
+  }
+
+  drawColors() {
+    const parts = this.colorParts();
+    if (parts.length === 0) {
+      this.itemsEl.createEl("p", { text: "Turn on Minimap for notes, in the Minimap tab, to change its colors." });
+      return;
+    }
+    const row = new Setting(this.itemsEl).setName("Reset all colors");
+    this.describeRow(row, "Every part below back to its default color.", [
+      "Each part of the minimap can have its own color. Changes show at once in every open note.",
+      "",
+      "The choices:",
+      "Default is the color the part has on its own.",
+      "Obsidian accent is the accent color set in Obsidian's Appearance settings.",
+      "Red to Gray are the theme's own colors, so they follow light and dark mode.",
+      "Custom... is a color you pick; it stays the same in light and dark mode.",
+      "",
+      "Opacity:",
+      "A color changes only the hue. How strongly a part is drawn stays with the sliders in the Minimap tab.",
+    ]);
+    row.addButton((button) => button.setButtonText("Reset all colors").onClick(() => this.setColors(undefined)));
+    for (const part of parts) this.addColorRow(part);
+  }
+
+  addColorRow(part) {
+    const choice = minimapColorChoice(this.plugin.settings.minimapColors, part.id);
+    const isCustom = choice !== null && MINIMAP_CUSTOM_COLOR.test(choice);
+    const row = new Setting(this.itemsEl).setName(part.name);
+    this.describeRow(row, part.short, part.desc ?? [part.short]);
+    if (isCustom) {
+      this.addPicker(row, part, choice);
+    } else {
+      this.addSwatch(row, part);
+    }
+    const presets = Object.entries(MINIMAP_COLOR_PRESETS).map(([id, preset]) => [id, preset.name]);
+    row.addDropdown((dropdown) => {
+      this.colorDropdowns.set(part.id, dropdown.selectEl);
+      dropdown
+        .addOptions({ default: "Default", ...Object.fromEntries(presets), custom: "Custom..." })
+        .setValue(isCustom ? "custom" : (choice ?? "default"))
+        .onChange((value) => {
+          const picked = value === "custom" ? this.currentHex(part) : value;
+          this.setColor(part, value === "default" ? null : picked);
+        });
+    });
+    if (choice === null) return;
+    row.addExtraButton((button) =>
+      button
+        .setIcon(RESET_ICON)
+        .setTooltip("Reset to default")
+        .onClick(() => this.setColor(part, null))
+    );
+  }
+
+  /* A color input. Obsidian's component reports a color only once the
+     picker closes ("change", 1.15.1 app.js); the element's own "input"
+     event reports it while it is dragged (MDN: input type="color"). */
+  addPicker(row, part, hex) {
+    row.addColorPicker((picker) => picker.setValue(hex).onChange((value) => this.pickColor(part, value)));
+    const inputEl = row.controlEl.querySelector('input[type="color"]');
+    inputEl?.addEventListener("input", () => this.pickColor(part, inputEl.value));
+  }
+
+  // A square in the part's color; its CSS has the theme's variables, so it follows the theme by itself
+  addSwatch(row, part) {
+    const { style } = row.controlEl.createDiv();
+    style.width = MINIMAP_SWATCH_SIZE;
+    style.height = MINIMAP_SWATCH_SIZE;
+    style.borderRadius = "var(--radius-s)";
+    style.border = "1px solid var(--background-modifier-border)";
+    style.backgroundColor = minimapColorCss(part, this.plugin.settings.minimapColors);
+  }
+
+  // The color a part has now as "#rrggbb", where its color picker starts: painted on one pixel and read back
+  currentHex(part) {
+    const { containerEl, plugin } = this;
+    const style = windowOf(containerEl).getComputedStyle(containerEl);
+    const readVariable = (name) => style.getPropertyValue(name).trim();
+    const canvasEl = document.createElement("canvas");
+    canvasEl.width = 1;
+    canvasEl.height = 1;
+    const context = canvasEl.getContext("2d");
+    if (!context) return MINIMAP_PICKER_START;
+    context.fillStyle = MINIMAP_PICKER_START; // stays when the browser cannot read the color
+    context.fillStyle = minimapCanvasColor(part, plugin.settings.minimapColors, readVariable);
+    context.fillRect(0, 0, 1, 1);
+    const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+    return `#${[red, green, blue].map((level) => level.toString(16).padStart(2, "0")).join("")}`;
+  }
+
+  // While a picker is dragged: the strips follow (one paint per frame), data.json is written once it rests
+  pickColor(part, hex) {
+    const { settings } = this.plugin;
+    settings.minimapColors = minimapColorsWith(settings.minimapColors, part.id, hex);
+    this.plugin.applyColors();
+    this.saveSliderSoon();
+  }
+
+  setColor(part, choice) {
+    this.setColors(minimapColorsWith(this.plugin.settings.minimapColors, part.id, choice));
+    this.colorDropdowns.get(part.id)?.focus(); // the rows are new, so the keyboard would start from the top
+  }
+
+  // Set the saved colors, show them and draw the rows again
+  setColors(colors) {
+    const { settings } = this.plugin;
+    if (colors) {
+      settings.minimapColors = colors;
+    } else {
+      delete settings.minimapColors;
+    }
+    this.plugin.applyColors();
+    this.saveSliderSoon();
+    this.drawBody();
+  }
+}
 
 // Settings saved by Interface Tweaks before 2.10.0 named the Reading view slider minimapReadingLightness
 function migrateOldSettings(data) {
@@ -976,7 +1286,7 @@ module.exports = class MarkdownMinimap extends Plugin {
     this.styleEls = new Map(); // key -> <style>, only while the minimap is on
 
     this.applyCss();
-    this.addSettingTab(new TweaksSettingTab(this.app, this));
+    this.addSettingTab(new MinimapSettingTab(this.app, this));
     this.addPaletteCommands();
     this.styledTooltips = new StyledTooltips(this); // the settings' info tooltips use it
     // Minimap for notes: one strip per note tab while on
@@ -1016,8 +1326,17 @@ module.exports = class MarkdownMinimap extends Plugin {
 
   // Bring the minimap in line with the current settings
   apply() {
+    // save() applies once data.json is written, which can be after the plugin was turned off
+    if (this.isUnloaded) return;
     this.applyCss();
     if (this.noteMinimaps) this.noteMinimaps.setEnabled(this.settings.noteMinimap);
+  }
+
+  // Show changed colors at once; the settings are saved apart (MinimapSettingTab)
+  applyColors() {
+    if (!this.noteMinimaps?.enabled) return;
+    this.applyCss(); // the frame and the text cursor
+    this.noteMinimaps.refreshColors();
   }
 
   /* Command palette entry for the header button (2026-12-02), so it
@@ -1039,6 +1358,7 @@ module.exports = class MarkdownMinimap extends Plugin {
 
   // Stop: undo the minimap
   onunload() {
+    this.isUnloaded = true;
     // Removes every strip, header button, listener and observer, and gives back the reserved width
     if (this.noteMinimaps) this.noteMinimaps.setEnabled(false);
     for (const styleEl of this.styleEls.values()) styleEl.remove();
@@ -1054,8 +1374,12 @@ module.exports = class MarkdownMinimap extends Plugin {
    from the note's text: each source line is a bar as long as the line,
    wrapped onto more rows past MINIMAP_WRAP_CHARS the way the editor wraps a
    long paragraph. Headings, code blocks, quotes and callouts, and the
-   frontmatter get their own colour, read from the theme's CSS variables, so
-   the strip follows light and dark mode. A frame with the look of Interface
+   frontmatter get their own colour, from the theme's CSS variables or the
+   Colors tab of the settings (MINIMAP_COLOR_PARTS). The theme's colours
+   follow light and dark mode. A line that embeds an SVG figure
+   is a faint block MINIMAP_BLOCK_ROWS rows tall (the "Figures in the
+   minimap" toggle), then any other
+   text it has as bars. A frame with the look of Interface
    Tweaks' PDF marker (viewportMarkerLook)
    covers the lines on screen, from the top line to the bottom one
    (minimapFrameHeight), and glides to a new place or size; a note just
@@ -1121,7 +1445,9 @@ module.exports = class MarkdownMinimap extends Plugin {
      dark/light mode changes; the colours are read again then;
    - scroll: the scroll events of the editor and of the Reading view;
    - text cursor: an editor update that set the selection (an
-     EditorView.updateListener registered as an editor extension).
+     EditorView.updateListener registered as an editor extension);
+   - figures: a file created, renamed or deleted, or the metadata cache
+     ready, can change which embeds have a file (watchFiles).
    Each of these only marks its tab as changed; one requestAnimationFrame
    then moves the frame and the canvas (both by transform), and paints the
    canvas again only when the lines or the size changed or the strip's own
@@ -1180,31 +1506,57 @@ const MINIMAP_TEXT_DELAY_MS = 300; // typing: the lines are read again once the 
 const MINIMAP_EMPTY_READ_RETRIES = 20;
 const MINIMAP_HEADING = /^#{1,6}\s/;
 // A heading's leading #s and a closing run of #s, if any: not part of its label
-const MINIMAP_HEADING_MARKS = /^#{1,6}\s+|\s+#+\s*$/g;
+// (?<!\s): tried once per run of spaces, not once per space, or 50,000 of them take seconds
+const MINIMAP_HEADING_MARKS = /^#{1,6}\s+|(?<!\s)\s+#+\s*$/g;
 const MINIMAP_QUOTE = /^\s*>/; // a quote or a callout line (a callout is a quote that starts with [!type])
 const MINIMAP_TOP_QUOTE = /^>/; // a top-level quote line (no indent), where a foldable callout and its body sit
 // A collapsible callout's first line: "> [!type]+" or "> [!type]-" (data-callout-fold, 1.15.1 app.js)
 const MINIMAP_CALLOUT_START = /^>\s*\[![^\]]+\]([+-])/;
 const MINIMAP_FRONTMATTER_FENCE = /^---\s*$/; // first and last line of the frontmatter
 
-/* How each kind of line is drawn: the theme variable of its colour, its
-   opacity and its bar height. Plain text is fainter, so headings, code and
-   callouts stand out; a heading's bar fills its whole row, like bold text.
+/* How each kind of line is drawn: its opacity and its bar height; its
+   colour is the one of the part with its name (MINIMAP_COLOR_PARTS).
+   Plain text is fainter, so headings, code and callouts stand out; a
+   heading's bar fills its whole row, like bold text.
    These opacities are the look at 100% of the text opacity slider, which
    scales them all (2026-12-01: default 30%, a subtler strip). */
 const MINIMAP_LINE_LOOK = {
-  text: { color: "--text-normal", alpha: 0.45, bar: MINIMAP_BAR_PX },
-  heading: { color: "--text-accent", alpha: 1, bar: MINIMAP_ROW_PX },
-  code: { color: "--code-normal", alpha: 0.45, bar: MINIMAP_BAR_PX },
-  quote: { color: "--blockquote-border-color", alpha: 0.7, bar: MINIMAP_BAR_PX },
-  frontmatter: { color: "--text-faint", alpha: 0.6, bar: MINIMAP_BAR_PX },
+  text: { alpha: 0.45, bar: MINIMAP_BAR_PX },
+  heading: { alpha: 1, bar: MINIMAP_ROW_PX },
+  code: { alpha: 0.45, bar: MINIMAP_BAR_PX },
+  quote: { alpha: 0.7, bar: MINIMAP_BAR_PX },
+  frontmatter: { alpha: 0.6, bar: MINIMAP_BAR_PX },
 };
-const MINIMAP_CODE_BAND = "--code-background"; // behind every line of a code block
-const MINIMAP_EDGE_COLOR = "--blockquote-border-color"; // left edge of quote and callout lines
-// Every theme variable the drawing reads (once per theme change; all checked in 1.15.1 app.css)
-const MINIMAP_COLOR_VARIABLES = [
-  ...new Set([...Object.values(MINIMAP_LINE_LOOK).map((look) => look.color), MINIMAP_CODE_BAND, MINIMAP_EDGE_COLOR]),
-];
+// The blocks of figures (their colours and opacity: MINIMAP_BLOCK_COLOR)
+const MINIMAP_BLOCK_ROWS = 7; // 21 px (2026-12-26: about 6 to 8 rows)
+const MINIMAP_BLOCK_GAP_PX = 1; // free space under a block, as under a text bar
+const MINIMAP_FIGURE_FILE = /\.svg$/i; // .drawio.svg too
+const MINIMAP_WIKI_EMBED = /\[\[([^\[\]]+)\]\]/; // [[target|title]]
+// [title](target "tooltip"): the target in <...>, or with no space and only balanced parentheses
+const MINIMAP_MARKDOWN_EMBED = /\[[^\[\]]*\]\(\s*(<[^<>]*>|[^\s()<]+(?:\([^\s()]*\)[^\s()]*)*)(?:\s+"[^"]*"|\s+'[^']*')?\s*\)/;
+// Either one after a "!" that no backslash turns into text; groups: a wiki embed's inner text, a Markdown embed's target
+const MINIMAP_EMBED = new RegExp(`(?<!\\\\)!(?:${MINIMAP_WIKI_EMBED.source}|${MINIMAP_MARKDOWN_EMBED.source})`, "g");
+const MINIMAP_INLINE_CODE = /(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)/g;
+const MINIMAP_INLINE_COMMENT = /%%.*?%%/g;
+const MINIMAP_COMMENT_MARK = "%%";
+// Opens a comment over several lines: %% at the start, no other % on the line (1.15.1 app.js, the Reading view's parser)
+const MINIMAP_COMMENT_START = /^ *%%[^%]*$/;
+/* Opens a $$ block: two or more $ at the start, no other $ on the line, so
+   $$x$$ on one line is no block. The line that closes it ends with at least
+   as many and has no other $ (closesMinimapMath). 1.15.1 app.js, as above. */
+const MINIMAP_MATH_START = /^(\${2,})[^$]*$/;
+const MINIMAP_MATH_END = /^[^$]*(\${2,}) *$/;
+// A list marker (group 1), then the spaces after it (group 2)
+const MINIMAP_LIST_ITEM = /^(\s*(?:[-*+]|\d+[.)]))(\s+|$)/;
+const MINIMAP_TASK_BOX = /^\[.\]\s+/;
+const MINIMAP_RULE = /^\s*([-*_])(?:[ \t]*\1){2,}\s*$/; // ---, ***, - - -
+const MINIMAP_ANY_HEADING = /^\s*#{1,6}(?:\s|$)/; // indented or empty too: enough to end a list item
+const MINIMAP_BLANK_LINE = /^[\s>]*$/; // nothing but spaces and quote marks
+// A fence with its marks (group 1) and the rest of its line (group 2)
+const MINIMAP_FENCE_LINE = /^\s*(`{3,}|~{3,})(.*)$/;
+const MINIMAP_CODE_INDENT = 4; // an indent of this many characters makes a code block; in a list item, past its text
+// What stands before a line's text: quote marks, then a heading's #s or a list marker with its task box
+const MINIMAP_LINE_MARKS = /^[\s>]*(?:#{1,6}\s+|(?:[-*+]|\d+[.)])\s+(?:\[.\]\s+)?)?/;
 
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
@@ -1224,26 +1576,262 @@ function setStyle(el, property, value) {
   el.style[property] = value;
 }
 
-/* The kind of every source line: a key of MINIMAP_LINE_LOOK, or "blank".
-   Fences toggle code blocks (CODE_FENCE, as in scanExercises); a --- on the
-   first line opens the frontmatter, the next --- closes it. */
-function minimapKinds(sources) {
-  let inCode = false;
-  let inFrontmatter = false;
+/* Read a note line by line for what starts or ends on another line: the
+   frontmatter (a --- on the first line opens it, the next one closes it),
+   fenced code, %% comments and $$ blocks, in which a fence or a %% means
+   nothing. Per line: isFrontmatter; isCode, in a fenced block, its fences
+   included; isQuoted, that block is in a quote or a callout; isComment,
+   nothing of it shows in the Reading view (a comment inside a quote does
+   not count, the quote keeps its line); text, the line without comments,
+   code and $$ blocks, where an embed is an embed. */
+function scanMinimapLines(sources) {
+  const isFence = (source) => MINIMAP_FRONTMATTER_FENCE.test(source);
+  const closing = isFence(sources[0]) ? sources.findIndex((source, index) => index > 0 && isFence(source)) : 0;
+  const bodyStart = closing === 0 ? 0 : closing < 0 ? sources.length : closing + 1;
+  const plain = { isFrontmatter: false, isCode: false, isQuoted: false, isComment: false, text: "" };
+  /* What the lines so far left open: a fence { marks, depth }, a
+     comment { depth }, a $$ block math { marks, depth }, each with the
+     quote depth it opened at; items, the open list items, outer ones
+     first, each { column, mark }: where its text starts, and the last
+     character of its marker, the same in all items of a list; outerItems,
+     the items around each open quote, by the quote depth they are at. And
+     whether the last line was blank, or left a place where an indented code
+     block can start. */
+  const scan = {
+    fence: null,
+    comment: null,
+    math: null,
+    depth: 0,
+    items: [],
+    outerItems: [],
+    afterBlank: true,
+    afterBreak: true,
+  };
   return sources.map((source, index) => {
-    if (index === 0 && MINIMAP_FRONTMATTER_FENCE.test(source)) {
-      inFrontmatter = true;
-      return "frontmatter";
+    if (index < bodyStart) return { ...plain, isFrontmatter: true };
+    const line = { ...plain, ...scanMinimapLine(scan, source) };
+    scan.afterBlank = MINIMAP_BLANK_LINE.test(source);
+    return line;
+  });
+}
+
+// The column a text ends at when it starts at column `start`, a tab going to the next multiple of MINIMAP_TAB_CHARS
+function minimapColumns(text, start = 0) {
+  let column = start;
+  for (const character of text) column += character === "\t" ? MINIMAP_TAB_CHARS - (column % MINIMAP_TAB_CHARS) : 1;
+  return column;
+}
+
+const minimapIndent = (content) => minimapColumns(content.match(/^\s*/)[0]);
+
+/* The indent a line has past the text of the innermost of its list items
+   (items as in scanMinimapLines; all of it outside a list). As in
+   Obsidian's parser (1.15.1 app.js), each item takes its own share off,
+   and a tab that reaches past the share goes with it whole. */
+function minimapIndentPast(content, items) {
+  let rest = content.match(/^\s*/)[0];
+  for (let level = 0; level < items.length && rest !== ""; level++) {
+    const share = items[level].column - (items[level - 1]?.column ?? 0);
+    let column = 0;
+    let taken = 0;
+    while (taken < rest.length && column < share) {
+      column = minimapColumns(rest[taken], column);
+      taken++;
     }
-    if (inFrontmatter) {
-      if (MINIMAP_FRONTMATTER_FENCE.test(source)) inFrontmatter = false;
-      return "frontmatter";
-    }
-    if (CODE_FENCE.test(source)) {
-      inCode = !inCode;
-      return "code";
-    }
-    if (inCode) return "code";
+    rest = rest.slice(taken);
+  }
+  return minimapColumns(rest);
+}
+
+// A line without its quote marks, at most depthMax of them: { depth, content }
+function splitMinimapQuote(source, depthMax) {
+  let depth = 0;
+  let content = source;
+  while (depth < depthMax && MINIMAP_QUOTE.test(content)) {
+    content = content.slice(content.indexOf(">") + 1);
+    depth++;
+  }
+  // The space after the last > is part of the mark
+  return { depth, content: depth > 0 ? content.replace(/^ /, "") : content };
+}
+
+/* One line of scanMinimapLines, changing scan for the lines after it. The
+   end of the quote or the list item that holds an open block ends the block
+   too. */
+function scanMinimapLine(scan, source) {
+  const open = scan.comment ?? scan.math ?? scan.fence; // a comment can hold a fence
+  const { depth, content: line } = splitMinimapQuote(source, open ? open.depth : Infinity);
+  if (open && (depth < open.depth || endsMinimapItem(scan, line))) {
+    Object.assign(scan, { fence: null, comment: null, math: null, afterBreak: true });
+    return scanMinimapLine(scan, source); // read again as a line outside any block
+  }
+
+  let content = line;
+  if (scan.comment) {
+    const end = content.indexOf(MINIMAP_COMMENT_MARK);
+    // The Reading view hides the code in a comment, the editor draws it as code
+    if (end < 0) return { isComment: depth === 0, ...scanMinimapFence(scan, content, depth) };
+    Object.assign(scan, { fence: null, comment: null, afterBreak: true });
+    content = content.slice(end + MINIMAP_COMMENT_MARK.length);
+    if (content.trim() === "") return { isComment: depth === 0 };
+  } else if (scan.math) {
+    if (closesMinimapMath(scan.math, content)) Object.assign(scan, { math: null, afterBreak: true });
+    return {};
+  } else if (scan.fence) {
+    return scanMinimapFence(scan, content, depth);
+  }
+
+  if (depth !== scan.depth) changeMinimapDepth(scan, source, depth);
+  const closedMark = leaveMinimapItems(scan, content);
+  // A marker like the closed item's starts the next item of that list,
+  // however deep it stands (1.15.1 app.js): "100. a", then a tab and "1. b"
+  const isNextItem = closedMark !== null && content.match(MINIMAP_LIST_ITEM)?.[1].at(-1) === closedMark;
+  // Any other line indented like code opens no item, fence, comment or $$
+  // block, even where it is only paragraph text
+  const isDeep = !isNextItem && minimapIndentPast(content, scan.items) >= MINIMAP_CODE_INDENT;
+  const isIndentedCode = minimapIndentedCode(scan, content, isDeep);
+  const body = isDeep ? content : enterMinimapItems(scan, content);
+  // The text of an item that starts here can be indented like code too
+  const isBodyDeep = isDeep || (body !== content && minimapIndent(body) >= MINIMAP_CODE_INDENT);
+  const code = isBodyDeep ? null : scanMinimapFence(scan, body, depth);
+  if (code) return code;
+  if (isIndentedCode || content.trim() === "") return {};
+  const opening = isBodyDeep ? "" : body.trimStart(); // in a list item a tab may stand before the marks
+  const math = opening.match(MINIMAP_MATH_START);
+  if (math) {
+    scan.math = { marks: math[1], depth };
+    return {};
+  }
+  if (MINIMAP_COMMENT_START.test(opening)) {
+    scan.comment = { depth };
+    return { isComment: depth === 0 && body === content }; // a list marker before it still shows
+  }
+  const text = content
+    .replace(MINIMAP_INLINE_CODE, (inlineCode) => "`".repeat(inlineCode.length)) // still something shown, but no embed
+    .replace(MINIMAP_INLINE_COMMENT, (comment) => " ".repeat(comment.length));
+  return { isComment: depth === 0 && text.trim() === "", text };
+}
+
+/* Whether a line ends the innermost open list item (1.15.1 app.js, the
+   Reading view's list parser): it starts left of the item's text, and
+   either comes after a blank line or starts something of its own, which a
+   $$ does not. Any other line there goes on with the item, code in it
+   included. */
+function endsMinimapItem(scan, content) {
+  if (scan.items.length === 0 || content.trim() === "") return false;
+  const indent = minimapIndent(content);
+  if (indent >= scan.items.at(-1).column) return false;
+  if (scan.afterBlank) return true;
+  /* Obsidian takes an item's indent off before it reads the item's lines,
+     so in an outer item a tab may stand before a %%. Left of every item's
+     text ("100. a", then a tab and %%) the tab stays, and the %% is text. */
+  const isInOuterItem = indent >= scan.items[0].column;
+  if (MINIMAP_COMMENT_START.test(isInOuterItem ? content.trimStart() : content)) return true;
+  const starts = [MINIMAP_LIST_ITEM, MINIMAP_ANY_HEADING, MINIMAP_RULE];
+  return starts.some((start) => start.test(content)) || minimapFenceStart(content) !== null;
+}
+
+// Close the list items a line ends; returns the mark of the outermost one, or null when it ends none
+function leaveMinimapItems(scan, content) {
+  if (!endsMinimapItem(scan, content)) return null;
+  // Only the item's column differs from one item to the next, so the line is read once, not once per item
+  const indent = minimapIndent(content);
+  let closed = null;
+  while (scan.items.length > 0 && indent < scan.items.at(-1).column) closed = scan.items.pop();
+  return closed.mark;
+}
+
+/* Go to another quote depth. A quote can stand in a list item, which goes
+   on after it: scan.outerItems keeps the items around the quote. */
+function changeMinimapDepth(scan, source, depth) {
+  if (depth > scan.depth) {
+    // Its > can stand left of the item's text and end it, like any other line
+    leaveMinimapItems(scan, splitMinimapQuote(source, scan.depth).content);
+    scan.outerItems[scan.depth] = scan.items;
+    scan.items = [];
+  } else {
+    scan.items = scan.outerItems[depth] ?? [];
+    scan.outerItems.length = depth;
+  }
+  Object.assign(scan, { depth, afterBreak: true });
+}
+
+/* Open the list items a line starts ("- 1. text" starts two) and return
+   the line's text after their markers */
+function enterMinimapItems(scan, content) {
+  let body = content;
+  let column = 0;
+  let marker = MINIMAP_RULE.test(body) ? null : body.match(MINIMAP_LIST_ITEM);
+  while (marker) {
+    const [whole, mark, space] = marker;
+    // Over 4 spaces after a marker: the text starts after one, the rest is its own indent
+    const kept = space.length > MINIMAP_CODE_INDENT ? mark.length + 1 : whole.length;
+    column = minimapColumns(body.slice(0, kept), column);
+    scan.items.push({ column, mark: mark.at(-1) });
+    body = body.slice(kept);
+    marker = body.match(MINIMAP_LIST_ITEM);
+  }
+  return body === content ? body : body.replace(MINIMAP_TASK_BOX, "");
+}
+
+// A fence's marks when a line can open one, or null
+function minimapFenceStart(content) {
+  const match = content.match(MINIMAP_FENCE_LINE);
+  // A backtick after the marks makes it inline code, not a fence (CommonMark 4.5)
+  if (!match || (match[1][0] === "`" && match[2].includes("`"))) return null;
+  return match[1];
+}
+
+/* Whether a line is in a fenced block, its fences included: opens or closes
+   scan.fence as the line says, and returns { isCode, isQuoted }, or null
+   for a line outside any block */
+function scanMinimapFence(scan, content, depth) {
+  const isQuoted = depth > 0;
+  if (scan.fence) {
+    if (closesMinimapFence(scan, content)) Object.assign(scan, { fence: null, afterBreak: true });
+    return { isCode: true, isQuoted };
+  }
+  const marks = minimapFenceStart(content);
+  if (marks === null) return null;
+  scan.fence = { marks, depth };
+  return { isCode: true, isQuoted };
+}
+
+/* Whether a line closes a fence: only marks, at least as many and of the
+   same kind, indented less than a code block past the text of the list
+   item it is in (CommonMark 4.5) */
+function closesMinimapFence({ fence: { marks }, items }, content) {
+  const text = content.trim();
+  const onlyMarks = text.length >= marks.length && text === marks[0].repeat(text.length);
+  return onlyMarks && minimapIndentPast(content, items) < MINIMAP_CODE_INDENT;
+}
+
+function closesMinimapMath({ marks }, content) {
+  const end = content.match(MINIMAP_MATH_END);
+  return end !== null && end[1].length >= marks.length;
+}
+
+/* Whether a line belongs to an indented code block: it is indented like
+   code (isDeep, from scanMinimapLine) and comes after a blank line,
+   another block or more of the same block, since it cannot interrupt a
+   paragraph (CommonMark 4.4). The items the line ends are closed before.
+   Updates scan.afterBreak. */
+function minimapIndentedCode(scan, content, isDeep) {
+  if (content.trim() === "") {
+    scan.afterBreak = true;
+    return false;
+  }
+  const isCode = isDeep && scan.afterBreak;
+  scan.afterBreak = isCode || MINIMAP_HEADING.test(content);
+  return isCode;
+}
+
+/* The kind of every source line: a key of MINIMAP_LINE_LOOK, or "blank".
+   scanned: scanMinimapLines of the same lines. */
+function minimapKinds(sources, scanned) {
+  return sources.map((source, index) => {
+    if (scanned[index].isFrontmatter) return "frontmatter";
+    if (scanned[index].isCode) return "code";
     if (source.trim() === "") return "blank";
     if (MINIMAP_HEADING.test(source)) return "heading";
     if (MINIMAP_QUOTE.test(source)) return "quote";
@@ -1252,17 +1840,21 @@ function minimapKinds(sources) {
 }
 
 /* Read a note's text into the minimap's lines, once per text change.
-   lines[i]: kind, indent and length in characters, and rows (how many strip
-   rows line i fills). rowStart[i]: the row where line i starts;
+   lines[i]: kind, indent and length in characters, rows (how many strip
+   rows line i fills), and inQuote on a code line in a quote. rowStart[i]: the row where line i starts;
    rowStart[lines.length] is the total number of rows, every line shown
    (NoteMinimaps.applyLayout gives hidden lines 0 rows). headings: the line
    and text of every heading, in order, for the hover label. callouts: the
    collapsible callouts, { start, end, fold } (header and last line, "+" or
    "-"). commentLines: the lines of %% comments, which Reading view does
-   not show. */
-function parseMinimap(text) {
-  const sources = text.split("\n");
-  const kinds = minimapKinds(sources);
+   not show. embedLines: minimapEmbedLines, empty without withFigures. */
+function parseMinimap(text, withFigures = false) {
+  /* Reading view gives a file's text with its own line endings, the editor
+     with \n. CodeMirror and Obsidian's parser both count \r\n, \n and a
+     lone \r as one line break (1.15.1 app.js), so the line numbers agree. */
+  const sources = text.split(/\r\n?|\n/);
+  const scanned = scanMinimapLines(sources);
+  const kinds = minimapKinds(sources, scanned);
   const rowStart = [0];
   const headings = [];
   const lines = sources.map((source, index) => {
@@ -1272,30 +1864,35 @@ function parseMinimap(text) {
     const rows = Math.max(1, Math.ceil(length / (MINIMAP_WRAP_CHARS - indent)));
     rowStart.push(rowStart[index] + rows);
     if (kinds[index] === "heading") headings.push({ line: index, text: source.replace(MINIMAP_HEADING_MARKS, "") });
-    return { kind: kinds[index], indent, length, rows };
+    const line = { kind: kinds[index], indent, length, rows };
+    return scanned[index].isQuoted ? { ...line, inQuote: true } : line;
   });
-  return { lines, rowStart, headings, callouts: minimapCallouts(sources, kinds), commentLines: minimapCommentLines(sources, kinds) };
+  return {
+    lines,
+    rowStart,
+    headings,
+    callouts: minimapCallouts(sources, kinds),
+    commentLines: scanned.flatMap(({ isComment }, index) => (isComment ? [index] : [])),
+    embedLines: withFigures ? minimapEmbedLines(sources, scanned) : [],
+  };
 }
 
 /* The collapsible callouts: a top-level quote line "> [!type]+" or
-   "> [!type]-" and the quote lines right after it. Nested ones (> > [!x])
-   fold with their parent. */
+   "> [!type]-" and the quote lines right after it, code in it included.
+   Nested ones (> > [!x]) fold with their parent. */
 function minimapCallouts(sources, kinds) {
   const callouts = [];
   for (let start = 0; start < sources.length; start++) {
     const match = kinds[start] === "quote" ? sources[start].match(MINIMAP_CALLOUT_START) : null;
     if (!match) continue;
     let end = start;
-    while (end + 1 < sources.length && kinds[end + 1] === "quote" && MINIMAP_TOP_QUOTE.test(sources[end + 1])) end++;
+    while (end + 1 < sources.length && MINIMAP_TOP_QUOTE.test(sources[end + 1])) end++;
     callouts.push({ start, end, fold: match[1] });
     start = end;
   }
   return callouts;
 }
 
-/* The lines of %% comments outside code and frontmatter: a line that is
-   only %% opens or closes a block; a line that starts and ends with %% is
-   a comment by itself. */
 /* The frontmatter lines a collapsed Properties block hides: all but the
    first, whose row stays for the block's heading, the one line the note
    still shows there (NoteMinimaps.propertiesCollapsed). */
@@ -1303,20 +1900,6 @@ function collapsedFrontmatterLines(lines) {
   const hidden = [];
   for (let index = 1; index < lines.length && lines[index].kind === "frontmatter"; index++) hidden.push(index);
   return lines[0]?.kind === "frontmatter" ? hidden : [];
-}
-
-function minimapCommentLines(sources, kinds) {
-  const comment = [];
-  let inside = false;
-  sources.forEach((source, index) => {
-    if (kinds[index] === "code" || kinds[index] === "frontmatter") return;
-    const trimmed = source.trim();
-    const wholeLine = trimmed.length > 4 && trimmed.startsWith("%%") && trimmed.endsWith("%%");
-    if (inside || trimmed.startsWith("%%")) comment.push(index);
-    if (trimmed.startsWith("%%") && !wholeLine) inside = !inside;
-    if (inside && trimmed.endsWith("%%") && trimmed.length > 2 && !trimmed.startsWith("%%")) inside = false;
-  });
-  return comment;
 }
 
 /* rowStart (see parseMinimap) with the given lines hidden: each takes 0
@@ -1378,6 +1961,75 @@ function headingSegments(text) {
   return parts;
 }
 
+/* One MINIMAP_EMBED match as { source, linkpath }, or null when it is
+   not an SVG file of the vault. Read as Obsidian reads it (1.15.1 app.js):
+   the path ends at #, a no-break space is a space, a Markdown target with
+   a ":" is a web address and any other is URI-decoded. A title or a size
+   changes nothing: every figure is drawn as wide as the text. */
+function minimapFigureEmbed(match) {
+  const [source, wikiText, markdownTarget] = match;
+  let target;
+  if (wikiText !== undefined) {
+    const bar = wikiText.indexOf("|");
+    target = bar > 0 ? wikiText.slice(0, bar).trim() : wikiText;
+    target = target.replace(/\\$/, ""); // in a table the | is written \|
+  } else {
+    target = markdownTarget.replace(/^<|>$/g, "");
+    if (target.includes(":") && !/^\.\.?\//.test(target)) return null;
+    try {
+      target = decodeURI(target);
+    } catch (error) {
+      // Not valid URI encoding: the target as written, as Obsidian does
+    }
+  }
+  const linkpath = target.split("#")[0].replace(/\u00A0/g, " ").trim().normalize("NFC");
+  if (!MINIMAP_FIGURE_FILE.test(linkpath)) return null;
+  return { source, linkpath };
+}
+
+/* The lines of a note that embed SVG files: { line, text, embeds,
+   isFollowed }, with text = the line without its quote, heading and list
+   marks, embeds from minimapFigureEmbed, and isFollowed = the next line
+   has text (a line with only quote marks counts as blank). scanned:
+   scanMinimapLines of the same lines. */
+function minimapEmbedLines(sources, scanned) {
+  const found = [];
+  scanned.forEach(({ text }, line) => {
+    const embeds = [...text.matchAll(MINIMAP_EMBED)].map(minimapFigureEmbed).filter((embed) => embed !== null);
+    if (embeds.length === 0) return;
+    const isFollowed = !MINIMAP_BLANK_LINE.test(sources[line + 1] ?? "");
+    found.push({ line, text: sources[line].replace(MINIMAP_LINE_MARKS, ""), embeds, isFollowed });
+  });
+  return found;
+}
+
+/* parseMinimap's lines with the figures in place. A line with an embed
+   whose file exists (its linkpath is in foundPaths, a Set) gets
+   figureCount, and figureRows, the rows they take at its top; its
+   length and the rows after them count only its other text. A line with no
+   file found stays as it is, and lines is not changed. */
+function minimapLinesWithFigures(lines, embedLines, foundPaths) {
+  const placed = [...lines];
+  for (const { line, text, embeds, isFollowed } of embedLines) {
+    const found = embeds.filter(({ linkpath }) => foundPaths.has(linkpath));
+    if (found.length === 0) continue;
+    const otherText = found.reduce((rest, { source }) => rest.replace(source, ""), text);
+    const length = otherText.trim().length;
+    const textRows = Math.ceil(length / (MINIMAP_WRAP_CHARS - lines[line].indent));
+    // The blank row a paragraph has after it, when the note has none there (a caption, more text)
+    const figureRows = MINIMAP_BLOCK_ROWS + (isFollowed || textRows > 0 ? 1 : 0);
+    placed[line] = { ...lines[line], length, rows: figureRows + textRows, figureRows, figureCount: found.length };
+  }
+  return placed;
+}
+
+/* Where the blocks of a line's figures go (CSS px): the free width split
+   into equal columns, one per figure. Returns { left, width } each. */
+function minimapBlockPlaces(count, left, freeWidth) {
+  const width = Math.max((freeWidth - (count - 1) * MINIMAP_PAD_PX) / count, 1);
+  return Array.from({ length: count }, (_, index) => ({ left: left + index * (width + MINIMAP_PAD_PX), width }));
+}
+
 /* A position in the note as a fractional source line (12.5 = halfway
    through the 13th line, 0-based 12) -> a fractional row of the strip */
 function rowAtLine(rowStart, linePos) {
@@ -1411,8 +2063,8 @@ const minimapTotalPx = (rowStart) => rowStart[rowStart.length - 1] * MINIMAP_ROW
 /* The frame's height (CSS px): the strip rows of the lines on screen, from
    line viewTop to line viewBottom, at least MINIMAP_FRAME_MIN_PX and at
    most the strip. 2026-12-02: it follows what the screen shows (a
-   figure is one row, a page of text many), as the owner preferred; a hidden
-   line takes 0 rows (applyLayout), so a collapsed callout or a fold does
+   figure is MINIMAP_BLOCK_ROWS rows, or one with figures off, a page of
+   text many), as the owner preferred; a hidden line takes 0 rows (applyLayout), so a collapsed callout or a fold does
    not stretch it; and it glides to a new height (draw), so a size change
    never pops. (A constant height, the share of the note the tab shows,
    was tried the same day and dropped: collapsed callouts and content that
@@ -1462,7 +2114,7 @@ function canvasPlacement(paintedOffset, offset, ratio, force) {
 
 /* One step of the frame's glide (2026-12-02: the frame jittered on a
    fast scroll). The line at the top of the tab moves unevenly on the strip:
-   a figure is one row but half the tab, and the editor and the Reading view
+   a figure is a few rows but half the tab, and the editor and the Reading view
    correct the heights of lines they had only estimated a frame after
    drawing them, which pulls the top line back. Instead of jumping there,
    the frame covers the share 1 - e^(-elapsed / MINIMAP_GLIDE_MS) of the
@@ -1609,31 +2261,33 @@ function trackedLinesPerPx(previous, line, scrollTop) {
 }
 
 /* Draw one source line on the strip, its first row at y = top (CSS px):
-   the band of a code line, the edge of a quote line, then one bar per row,
-   as long as the characters in that row. opacity (0 to 1, the text
+   the band of a code line, the edge of a line in a quote, then one bar per row,
+   as long as the characters in that row. The bars start under the line's
+   figures, if any, which paintBlocks draws. opacity (0 to 1, the text
    opacity slider) scales every alpha of MINIMAP_LINE_LOOK, the band and
-   the edge alike. */
+   the edge alike. colors: NoteMinimaps.partColors. */
 function paintMinimapLine(context, line, top, width, charPx, colors, opacity) {
   const height = line.rows * MINIMAP_ROW_PX;
   context.globalAlpha = opacity;
   if (line.kind === "code") {
-    context.fillStyle = colors[MINIMAP_CODE_BAND];
+    context.fillStyle = colors.codeBand;
     context.fillRect(0, top, width, height);
   }
-  if (line.kind === "quote") {
-    context.fillStyle = colors[MINIMAP_EDGE_COLOR];
+  if (line.kind === "quote" || line.inQuote) {
+    context.fillStyle = colors.quote;
     context.fillRect(0, top, MINIMAP_EDGE_PX, height);
   }
 
   const look = MINIMAP_LINE_LOOK[line.kind];
   if (look && line.length > 0) {
     context.globalAlpha = look.alpha * opacity;
-    context.fillStyle = colors[look.color];
+    context.fillStyle = colors[line.kind];
     const left = MINIMAP_PAD_PX + line.indent * charPx;
     const charsPerRow = MINIMAP_WRAP_CHARS - line.indent;
-    for (let row = 0; row < line.rows; row++) {
+    const figureRows = line.figureRows ?? 0;
+    for (let row = 0; row < line.rows - figureRows; row++) {
       const chars = Math.min(line.length - row * charsPerRow, charsPerRow);
-      context.fillRect(left, top + row * MINIMAP_ROW_PX, chars * charPx, look.bar);
+      context.fillRect(left, top + (figureRows + row) * MINIMAP_ROW_PX, chars * charPx, look.bar);
     }
   }
   context.globalAlpha = 1;
@@ -1652,7 +2306,9 @@ class NoteMinimaps {
     this.frames = new WindowFrames((view, repaint) => this.draw(view, repaint));
     this.textChangedViews = new Set(); // tabs whose text is read again when the timer fires
     this.textTimer = null; // the pending text read, or null
-    this.colors = new WeakMap(); // window -> theme variable -> colour; weak, so a closed popout is not kept
+    this.colors = new WeakMap(); // window -> part id -> colour (partColors); weak, so a closed popout is not kept
+    this.fileEvents = []; // [emitter, event ref] pairs, while figures are on (watchFiles)
+    this.filesTimer = null; // the pending look-up of the figures' links, or null
 
     const workspace = this.app.workspace;
     const onWorkspaceChange = () => this.refresh();
@@ -1686,8 +2342,17 @@ class NoteMinimaps {
     );
     plugin.registerEvent(
       workspace.on("css-change", () => {
-        this.colors = new WeakMap();
-        for (const view of this.followed.keys()) this.markChanged(view, true);
+        this.refreshColors();
+      })
+    );
+    /* Obsidian 1.15.1 fires no "css-change" for a new accent colour, 1.16.2
+       does. Both fire the vault's "config-changed" with the setting's name
+       (app.js; not in the public API). refreshColors reads nothing now: the
+       next frame does, after every listener ran, so the new variables are
+       in place and two events in a row still mean one read and one paint. */
+    plugin.registerEvent(
+      this.app.vault.on("config-changed", (setting) => {
+        if (setting === "accentColor") this.refreshColors();
       })
     );
     /* updateListener runs after every update of an editor (1.15.1 app.js);
@@ -1727,6 +2392,12 @@ class NoteMinimaps {
     );
   }
 
+  // The theme or the chosen colours changed: read them again and paint every strip on its next frame
+  refreshColors() {
+    this.colors = new WeakMap();
+    for (const view of this.followed.keys()) this.markChanged(view, true);
+  }
+
   /* The settings toggle. On: follow every note tab and apply the width (the
      slider may have changed). Off: remove every strip, button, listener,
      observer, pending frame and timer, and give back the reserved width. */
@@ -1738,7 +2409,13 @@ class NoteMinimaps {
       if (this.textTimer !== null) window.clearTimeout(this.textTimer);
       this.textTimer = null;
       this.colors = new WeakMap();
+      this.watchFiles(false);
       return;
+    }
+    this.colors = new WeakMap(); // the chosen colours may have changed (Reset all settings)
+    // The figures toggle changed: the tabs followed already are laid out again with or without them
+    if (this.watchFiles(this.plugin.settings.minimapFigures)) {
+      for (const state of this.followed.values()) this.parseText(state);
     }
     this.refresh();
     for (const state of this.followed.values()) this.applyVisibility(state);
@@ -1814,6 +2491,8 @@ class NoteMinimaps {
       padding: { start: view.contentEl.style.paddingInlineStart, end: view.contentEl.style.paddingInlineEnd },
       path: null, // the note whose lines are parsed
       parsed: null, // parseMinimap() of its text
+      textLines: [], // parseMinimap's lines, without figures (see placeFigures)
+      foundFigures: "", // the linkpaths whose files placeFigures found, as text
       labelText: null, // the heading the label shows now (see showLabel)
       labelCache: new Map(), // heading text -> its rendered label content, emptied on a new parse
       emptyReads: 0, // reads in a row that found "" in a non-empty file (see readText)
@@ -1951,13 +2630,10 @@ class NoteMinimaps {
     const otherNote = path !== state.path;
     state.path = path;
     state.text = text;
-    state.parsed = parseMinimap(text);
     state.labelCache.clear(); // the headings may have changed
     state.labelText = null;
     if (otherNote) state.calloutFolds.clear(); // those were another note's callouts
-    state.hiddenKey = ""; // the new parse shows every line: lay it out again
-    this.scanCallouts(state, this.modeOf(state));
-    this.applyLayout(state);
+    this.parseText(state);
     const fileHasText = (state.view.file?.stat?.size ?? 0) > 0;
     if (text === "" && fileHasText && state.emptyReads < MINIMAP_EMPTY_READ_RETRIES) {
       state.emptyReads++;
@@ -1975,6 +2651,69 @@ class NoteMinimaps {
       this.applyVisibility(state);
     } else {
       this.markChanged(state.view, true);
+    }
+  }
+
+  // Parse state.text and lay the strip out with its figures and hidden lines; the caller asks for the paint
+  parseText(state) {
+    state.parsed = parseMinimap(state.text, this.plugin.settings.minimapFigures);
+    state.textLines = state.parsed.lines;
+    state.foundFigures = "";
+    this.placeFigures(state);
+    state.hiddenKey = ""; // the new parse shows every line: lay it out again
+    this.scanCallouts(state, this.modeOf(state));
+    this.applyLayout(state);
+  }
+
+  /* Look up the files of the note's embeds, as Obsidian does
+     (getFirstLinkpathDest), and give the lines of those found the rows of a
+     figure, every line shown. Returns false when it found the same as before. */
+  placeFigures(state) {
+    const isFound = (linkpath) => {
+      const file = this.app.metadataCache.getFirstLinkpathDest(linkpath, state.view.file?.path ?? "");
+      return !!file && MINIMAP_FIGURE_FILE.test(file.path); // "a.svg" can also find a note a.svg.md
+    };
+    const linkpaths = state.parsed.embedLines.flatMap(({ embeds }) => embeds.map(({ linkpath }) => linkpath));
+    const foundPaths = new Set([...new Set(linkpaths)].filter(isFound));
+    const foundFigures = [...foundPaths].join("|");
+    if (foundFigures === state.foundFigures) return false;
+    state.foundFigures = foundFigures;
+    state.parsed.lines = minimapLinesWithFigures(state.textLines, state.parsed.embedLines, foundPaths);
+    state.parsed.rowStart = minimapRowStart(state.parsed.lines, new Set());
+    return true;
+  }
+
+  /* While figures are on, look their links up again when a file comes, goes
+     or moves, and when the metadata cache is ready (a note can open before
+     it knows every file). Once per burst, and after the cache handled the
+     event too. Returns whether watching started or stopped. */
+  watchFiles(watch) {
+    if (watch === this.fileEvents.length > 0) return false;
+    for (const [emitter, ref] of this.fileEvents) emitter.offref(ref);
+    this.fileEvents = [];
+    if (this.filesTimer !== null) window.clearTimeout(this.filesTimer);
+    this.filesTimer = null;
+    if (!watch) return true;
+    const relinkSoon = () => {
+      if (this.filesTimer !== null) window.clearTimeout(this.filesTimer);
+      this.filesTimer = window.setTimeout(() => {
+        this.filesTimer = null;
+        this.relinkFigures();
+      }, MINIMAP_TEXT_DELAY_MS);
+    };
+    const { vault, metadataCache } = this.app;
+    this.fileEvents = ["create", "rename", "delete"].map((name) => [vault, vault.on(name, relinkSoon)]);
+    this.fileEvents.push([metadataCache, metadataCache.on("resolved", relinkSoon)]);
+    return true;
+  }
+
+  // Look the figures up again, and paint the tabs where that changed something
+  relinkFigures() {
+    for (const [view, state] of this.followed) {
+      if (!this.placeFigures(state)) continue;
+      state.hiddenKey = "";
+      this.applyLayout(state);
+      this.markChanged(view, true);
     }
   }
 
@@ -2480,7 +3219,7 @@ class NoteMinimaps {
     context.setTransform(ratio, 0, 0, ratio, 0, 0); // draw in CSS px
     context.clearRect(0, 0, width, height);
 
-    const colors = this.themeColors(state);
+    const colors = this.partColors(state);
     const opacity = this.plugin.settings.minimapTextOpacity / 100;
     const charPx = (width - 2 * MINIMAP_PAD_PX) / MINIMAP_WRAP_CHARS;
     const { lines, rowStart } = state.parsed;
@@ -2489,19 +3228,47 @@ class NoteMinimaps {
     const firstLine = Math.floor(lineAtRow(rowStart, offset / MINIMAP_ROW_PX));
     for (let index = firstLine; index < lines.length && rowStart[index] < bottomRow; index++) {
       if (rowStart[index + 1] === rowStart[index]) continue; // a hidden line (applyLayout) has no rows to draw
-      paintMinimapLine(context, lines[index], rowStart[index] * MINIMAP_ROW_PX - offset, width, charPx, colors, opacity);
+      const top = rowStart[index] * MINIMAP_ROW_PX - offset;
+      paintMinimapLine(context, lines[index], top, width, charPx, colors, opacity);
+      if (lines[index].figureCount) this.paintBlocks(context, lines[index], { top, width, charPx, ratio, colors });
     }
   }
 
-  /* The theme's colours in the tab's window, read once per theme change
-     (MDN: getComputedStyle(el).getPropertyValue("--name")). A popout gets
-     its styles copied in as it opens (app.js), so a read with a variable
-     still empty is not kept: the next paint reads again. */
-  themeColors(state) {
+  /* Draw a line's figures: for each a flat block and, over its left side, an
+     edge, on whole device px. place: the line's top, the strip's width and
+     the width of a character, in CSS px, the pixel ratio and the colours
+     (partColors). */
+  paintBlocks(context, line, { top, width, charPx, ratio, colors }) {
+    const left = MINIMAP_PAD_PX + line.indent * charPx;
+    const height = MINIMAP_BLOCK_ROWS * MINIMAP_ROW_PX - MINIMAP_BLOCK_GAP_PX;
+    const toDevicePx = (px) => Math.round(px * ratio) / ratio;
+    const edgeOpacity = this.plugin.settings.minimapFigureOpacity / 100;
+    for (const block of minimapBlockPlaces(line.figureCount, left, width - MINIMAP_PAD_PX - left)) {
+      const box = [toDevicePx(block.left), toDevicePx(top), toDevicePx(block.width), toDevicePx(height)];
+      context.fillStyle = colors.figureBlock;
+      context.globalAlpha = edgeOpacity * MINIMAP_BLOCK_FILL_SHARE;
+      context.fillRect(...box);
+      // A browser that cannot read the edge's color-mix ignores this and keeps the block's colour (MDN: fillStyle)
+      context.fillStyle = colors.figureEdge;
+      context.globalAlpha = edgeOpacity;
+      context.fillRect(box[0], box[1], toDevicePx(MINIMAP_EDGE_PX), box[3]);
+    }
+    context.globalAlpha = 1;
+  }
+
+  /* The colours of the canvas's parts in the tab's window, part id ->
+     colour, read once per theme or settings change (MDN:
+     getComputedStyle(el).getPropertyValue("--name")). A popout gets its
+     styles copied in as it opens (app.js), so a read with a colour still
+     missing is not kept: the next paint reads again. */
+  partColors(state) {
     const cached = this.colors.get(state.win);
     if (cached) return cached;
     const style = state.win.getComputedStyle(state.stripEl);
-    const colors = Object.fromEntries(MINIMAP_COLOR_VARIABLES.map((name) => [name, style.getPropertyValue(name).trim()]));
+    const readVariable = (name) => style.getPropertyValue(name).trim();
+    const saved = this.plugin.settings.minimapColors;
+    const parts = MINIMAP_COLOR_PARTS.filter((part) => !part.isElement);
+    const colors = Object.fromEntries(parts.map((part) => [part.id, minimapCanvasColor(part, saved, readVariable)]));
     if (Object.values(colors).every((value) => value !== "")) this.colors.set(state.win, colors);
     return colors;
   }
