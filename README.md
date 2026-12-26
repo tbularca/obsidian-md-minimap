@@ -25,7 +25,7 @@ Settings > Markdown Minimap has one toggle and, while it is on:
 
 Each setting shows a one-line summary; the info button beside it shows the full explanation.
 
-How the minimap works, and which Obsidian internals it relies on, is explained above the class `NoteMinimaps` in `main.js`. Code shared with the other two plugins sits between `// ---- shared: <name>` marker comments and is kept identical in all of them.
+How the minimap works, and which Obsidian internals it relies on, is explained above the class `NoteMinimaps` in `main.js`. Code shared with our other plugins ([Graph Tweaks](../obsidian-graph-tweaks) is the fourth) sits between `// ---- shared: <name>` marker comments and is kept identical in every plugin that uses it.
 
 ## Install
 

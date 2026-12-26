@@ -9,6 +9,8 @@
    alone. Code more than one of them uses is copied into each between
    "// ---- shared: <name>" marker comments and kept identical, which the
    vault's .verificare/plugin_shared_check.py checks.
+   Since 2026-12-26 there is a fourth, obsidian-graph-tweaks (Graph Tweaks):
+   the graph view tweak Interface Tweaks 3.5.0 held.
    This plugin is the note minimap of Interface Tweaks 2.10.3, unchanged in
    behaviour; its saved settings keep their keys.
 
@@ -114,7 +116,7 @@ const viewportFrameRules = ({ border, fill }) =>
   ].join("\n  ");
 // ---- end shared: viewport-marker-look ----
 
-// ---- shared: window-frames (keep identical in obsidian-interface-tweaks, obsidian-md-minimap; .verificare/plugin_shared_check.py) ----
+// ---- shared: window-frames (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-graph-tweaks; .verificare/plugin_shared_check.py) ----
 /* Popout windows (2026-12-01: a note in a popout kept a blank
    minimap). A tab dragged out or opened in a new window lives in another
    window, with its own rendering: frames, ResizeObserver and computed style
@@ -239,7 +241,7 @@ class NoteFlags {
 }
 // ---- end shared: note-flags ----
 
-// ---- shared: styled-tooltips (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks; .verificare/plugin_shared_check.py) ----
+// ---- shared: styled-tooltips (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks, obsidian-graph-tweaks; .verificare/plugin_shared_check.py) ----
 /* Tooltips with a layout (2026-12-02): the word count's counts
    (obsidian-interface-tweaks) and the settings' full explanations. A tooltip's text is plain (setText,
    1.15.1 app.js), so its lines cannot be styled by CSS alone. A tooltip
@@ -312,7 +314,7 @@ class StyledTooltips {
 }
 // ---- end shared: styled-tooltips ----
 
-// ---- shared: settings-tab (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks; .verificare/plugin_shared_check.py) ----
+// ---- shared: settings-tab (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks, obsidian-graph-tweaks; .verificare/plugin_shared_check.py) ----
 /* The settings framework, the same in each plugin of the split (2026-12-02, ticket #45): a tab row of groups, info buttons, the
    reset-all modal, requirement lines. Each plugin defines, outside this
    block, GROUPS (its settings), ITEMS and DEFAULTS (built from GROUPS)
@@ -985,7 +987,7 @@ module.exports = class MarkdownMinimap extends Plugin {
     this.app.workspace.onLayoutReady(() => this.apply());
   }
 
-  // ---- shared: plugin-settings (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks; .verificare/plugin_shared_check.py) ----
+  // ---- shared: plugin-settings (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks, obsidian-graph-tweaks; .verificare/plugin_shared_check.py) ----
   // Add, refresh or remove the <style> element of every tweak that has CSS
   applyCss() {
     for (const item of ITEMS) {
