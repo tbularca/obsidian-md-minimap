@@ -2,8 +2,6 @@
 
 An Obsidian plugin that draws a minimap beside every note, on the left or the right, in editing and in Reading view. Each line of the note is a bar as long as the line; headings, code, quotes and callouts, and the frontmatter get their own colours from the theme. Each SVG figure shows as a faint block with a coloured edge on its left, and every colour can be changed. A frame covers the part of the note on screen.
 
-Until December 2026 the minimap was part of the Interface Tweaks plugin (up to 2.10.3); it now has its own plugin. The settings it had there keep their keys. It works with or without [Interface Tweaks](../obsidian-interface-tweaks) and [Vault Tweaks](../obsidian-vault-tweaks).
-
 ## How to use it
 
 - Click or drag the strip, or scroll the wheel over it, to move through the note.
@@ -23,7 +21,7 @@ The Minimap tab has two toggles. Minimap for notes turns the strip on; while it 
 | Side | The edge of the note the strip sits on; the text keeps that much space free |
 | Strip width | How wide the strip is |
 | Minimap text opacity | How strongly the note's lines are drawn |
-| Marker strength | How strongly the frame is drawn (the look of Interface Tweaks' PDF viewport marker) |
+| Marker strength | How strongly the frame is drawn |
 | Reading view tracking | How often Reading view's exact top line is read while scrolling: exact (0%) to light (100%) |
 
 Figures in the minimap shows the SVG figures as blocks; off, the line of a figure looks like a line of text. While it is on:
@@ -50,7 +48,7 @@ The Colors tab has one row for each part of the minimap. A part can have its def
 
 Each setting shows a one-line summary; the info button beside it, where there is more to say, shows the full explanation.
 
-How the minimap works, and which Obsidian internals it relies on, is explained above the class `NoteMinimaps` in `main.js`; the colours, above `MINIMAP_COLOR_PARTS`. Code shared with our other plugins ([3D Graph](../obsidian-3d-graph) is the fourth) sits between `// ---- shared: <name>` marker comments and is kept identical in every plugin that uses it.
+How the minimap works, and which Obsidian internals it relies on, is explained above the class `NoteMinimaps` in `main.js`; the colours, above `MINIMAP_COLOR_PARTS`.
 
 ## Install
 
@@ -58,12 +56,6 @@ How the minimap works, and which Obsidian internals it relies on, is explained a
 2. In Obsidian, open Settings > Community plugins and enable Markdown Minimap.
 
 The plugin has no build step: `main.js` is the source. Settings are saved by Obsidian in `data.json` next to it, which this repository does not track.
-
-## Upgrading from Interface Tweaks 2.10.x
-
-Markdown Minimap reads only its own `data.json`, so the minimap settings saved by Interface Tweaks 2.10.x do not carry over: the plugin starts from its defaults. After the upgrade, set again in Settings > Markdown Minimap the toggle Minimap for notes and, under it, Side, Strip width, Minimap text opacity, Marker strength and Reading view tracking. Notes whose minimap you had hidden show it again; hide it once more with the list button in the tab header.
-
-The old values stay in Interface Tweaks' `data.json`, unused by Interface Tweaks 3.x: the keys `noteMinimap`, `minimapSide`, `minimapWidth`, `minimapTextOpacity`, `minimapMarkerStrength`, `minimapTrackingLightness`, and the list `noteState.minimapHidden`.
 
 ## Where it is developed
 

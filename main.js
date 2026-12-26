@@ -1,18 +1,6 @@
-/* Markdown Minimap (2026-12-01; its own plugin since 2026-12-02):
+/* Markdown Minimap (2026-12-01):
    a minimap beside every note, with a toggle and its sub-settings in
    Settings > Markdown Minimap.
-
-   Split from Interface Tweaks 2.10.3 (2026-12-02, ticket #45) into
-   three plugins: obsidian-interface-tweaks (Interface Tweaks, general
-   tweaks), obsidian-md-minimap (Markdown Minimap) and obsidian-vault-tweaks
-   (Vault Tweaks, the tweaks built on this vault's layout). Each works
-   alone. Code more than one of them uses is copied into each between
-   "// ---- shared: <name>" marker comments and kept identical, which the
-   vault's .verificare/plugin_shared_check.py checks.
-   Since 2026-12-26 there is a fourth, obsidian-3d-graph (3D Graph):
-   the graph view tweak Interface Tweaks 3.5.0 held.
-   This plugin started as the note minimap of Interface Tweaks 2.10.3; the
-   settings it had there keep their keys.
 
    How the toggle works: CSS_NOTE_MINIMAP is a <style> element, present in
    the page only while the toggle is on, rebuilt from the settings on every
@@ -77,15 +65,12 @@ const foldedRanges = (() => {
   }
 })();
 
-// ---- shared: code-fence (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks; .verificare/plugin_shared_check.py) ----
+// ---- shared: code-fence ----
 const CODE_FENCE = /^\s*(```|~~~)/; // inside a code block, # and --- are code, not structure
 // ---- end shared: code-fence ----
 
-// ---- shared: viewport-marker-look (keep identical in obsidian-interface-tweaks, obsidian-md-minimap; .verificare/plugin_shared_check.py) ----
-/* The viewport marker's look (2026-12-01), shared by the marker in PDF
-   thumbnails (obsidian-interface-tweaks, CSS_PDF_VIEWPORT_MARKER) and the
-   frame of the note minimap (obsidian-md-minimap, CSS_NOTE_MINIMAP), so
-   both look the same. color-mix() keeps the fill a tint of the
+// ---- shared: viewport-marker-look ----
+/* The look of the marker over the part in view (2026-12-01). color-mix() keeps the fill a tint of the
    accent colour (Obsidian's own CSS uses color-mix).
    Strength (2026-12-01: up to 100% it was too faint): up to 100% it
    is the opacity (0 to 1, hence the division by 100); from 100% to 150%
@@ -125,7 +110,7 @@ const viewportFrameRules = ({ border, fill }) =>
   ].join("\n  ");
 // ---- end shared: viewport-marker-look ----
 
-// ---- shared: window-frames (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-3d-graph; .verificare/plugin_shared_check.py) ----
+// ---- shared: window-frames ----
 /* Popout windows (2026-12-01: a note in a popout kept a blank
    minimap). A tab dragged out or opened in a new window lives in another
    window, with its own rendering: frames, ResizeObserver and computed style
@@ -183,7 +168,7 @@ class WindowFrames {
 }
 // ---- end shared: window-frames ----
 
-// ---- shared: markdown-views (keep identical in obsidian-interface-tweaks, obsidian-md-minimap; .verificare/plugin_shared_check.py) ----
+// ---- shared: markdown-views ----
 const MARKDOWN_VIEW_TYPE = "markdown"; // MarkdownView's view type (1.15.1 app.js: var Zs="markdown")
 // The CodeMirror fields (view.editor.cm) the minimap and the paragraph numbers read; missing after
 // an update: the feature leaves that editor alone (the minimap shows no frame while editing)
@@ -199,15 +184,12 @@ function isUsableEditor(cm) {
 }
 // ---- end shared: markdown-views ----
 
-// ---- shared: note-flags (keep identical in obsidian-interface-tweaks, obsidian-md-minimap; .verificare/plugin_shared_check.py) ----
+// ---- shared: note-flags ----
 /* Per-note on/off flags kept across restarts (2026-12-02): the paths
    of the notes that have a flag, saved in data.json under
    settings[NOTE_STATE_KEY][name]. They are not settings, so "Reset all"
    keeps them (TweaksSettingTab.resetAll). A renamed note keeps its flag,
-   a deleted one loses it. Used by the minimap (hidden notes,
-   obsidian-md-minimap) and the paragraph numbers (notes with numbers on,
-   obsidian-interface-tweaks), each in its own plugin's data.json.
-   NOTE_STATE_KEY is in the settings-tab block, which keeps it on a reset. */
+   a deleted one loses it. NOTE_STATE_KEY is in the settings-tab block, which keeps it on a reset. */
 class NoteFlags {
   // name: the list's key under NOTE_STATE_KEY; onRename: called when a flagged note was renamed
   constructor(plugin, name, onRename) {
@@ -250,9 +232,9 @@ class NoteFlags {
 }
 // ---- end shared: note-flags ----
 
-// ---- shared: styled-tooltips (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks, obsidian-3d-graph; .verificare/plugin_shared_check.py) ----
-/* Tooltips with a layout (2026-12-02): the word count's counts
-   (obsidian-interface-tweaks) and the settings' full explanations. A tooltip's text is plain (setText,
+// ---- shared: styled-tooltips ----
+/* Tooltips with a layout (2026-12-02), such as
+   the settings' full explanations. A tooltip's text is plain (setText,
    1.15.1 app.js), so its lines cannot be styled by CSS alone. A tooltip
    created with STYLED_TOOLTIP_CLASS (setTooltip's classes option) is
    rebuilt as one element per line: left-aligned, a block title (a line
@@ -264,9 +246,8 @@ class NoteFlags {
    the tooltip keeps the size Obsidian placed it by. Inline styles, so it
    needs no tweak's CSS to be on. Always on: only body's own children are
    watched (not its subtree, which would see every change in the app).
-   Each plugin of the split runs its own copy: the first one to see a
-   tooltip rebuilds it, and the others find no text left to rebuild
-   (styleTooltip), so they work alone and together. */
+   A tooltip already rebuilt has no text left to rebuild (styleTooltip),
+   so a second observer of this class leaves it alone. */
 const STYLED_TOOLTIP_CLASS = "interface-tweaks-styled-tooltip";
 
 class StyledTooltips {
@@ -323,10 +304,10 @@ class StyledTooltips {
 }
 // ---- end shared: styled-tooltips ----
 
-// ---- shared: settings-tab (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks, obsidian-3d-graph; .verificare/plugin_shared_check.py) ----
-/* The settings framework, the same in each plugin of the split (2026-12-02, ticket #45): a tab row of groups, info buttons, the
-   reset-all modal, requirement lines. Each plugin defines, outside this
-   block, GROUPS (its settings), ITEMS and DEFAULTS (built from GROUPS)
+// ---- shared: settings-tab ----
+/* The settings framework (2026-12-02): a tab row of groups,
+   info buttons, the reset-all modal, requirement lines. Defined outside this
+   block: GROUPS (its settings), ITEMS and DEFAULTS (built from GROUPS)
    and RESET_ALL_TEXT (the warning in the reset-all modal); the tab reads
    plugin.settings, plugin.save() and plugin.manifest.name. */
 
@@ -1051,7 +1032,6 @@ const GROUPS = [
             default: 90,
             desc: [
               "How strongly the frame over the part in view is drawn.",
-              "It has the look of the PDF viewport marker of Interface Tweaks, at this strength.",
             ],
           },
           // How often Reading view's exact top line is read while scrolling (NoteMinimaps.readingViewport; 2026-12-02)
@@ -1269,7 +1249,7 @@ class MinimapSettingTab extends TweaksSettingTab {
   }
 }
 
-// Settings saved by Interface Tweaks before 2.10.0 named the Reading view slider minimapReadingLightness
+// Older saved settings name the Reading view slider minimapReadingLightness
 function migrateOldSettings(data) {
   if ("minimapReadingLightness" in data && !("minimapTrackingLightness" in data)) {
     data.minimapTrackingLightness = data.minimapReadingLightness;
@@ -1293,11 +1273,11 @@ module.exports = class MarkdownMinimap extends Plugin {
     this.noteMinimaps = new NoteMinimaps(this);
     /* Last, after every setup above: enabled while Obsidian runs, the layout
        is already ready and onLayoutReady calls back at once, so apply()
-       must find the minimap in place (Interface Tweaks 2.10.2) */
+       must find the minimap in place */
     this.app.workspace.onLayoutReady(() => this.apply());
   }
 
-  // ---- shared: plugin-settings (keep identical in obsidian-interface-tweaks, obsidian-md-minimap, obsidian-vault-tweaks, obsidian-3d-graph; .verificare/plugin_shared_check.py) ----
+  // ---- shared: plugin-settings ----
   // Add, refresh or remove the <style> element of every tweak that has CSS
   applyCss() {
     for (const item of ITEMS) {
@@ -1369,7 +1349,7 @@ module.exports = class MarkdownMinimap extends Plugin {
 /* Minimap for notes (2026-12-01).
 
    A strip on the left or right edge (Side setting) of every note tab (Markdown view), in editing
-   and in Reading view, like the minimap of Sublime Text or VS Code but on
+   and in Reading view, like the minimap of a code editor but on
    the left by default, where a PDF tab has its thumbnails. It is drawn on a <canvas>
    from the note's text: each source line is a bar as long as the line,
    wrapped onto more rows past MINIMAP_WRAP_CHARS the way the editor wraps a
@@ -1379,8 +1359,8 @@ module.exports = class MarkdownMinimap extends Plugin {
    follow light and dark mode. A line that embeds an SVG figure
    is a faint block MINIMAP_BLOCK_ROWS rows tall (the "Figures in the
    minimap" toggle), then any other
-   text it has as bars. A frame with the look of Interface
-   Tweaks' PDF marker (viewportMarkerLook)
+   text it has as bars. A frame
+   (viewportMarkerLook)
    covers the lines on screen, from the top line to the bottom one
    (minimapFrameHeight), and glides to a new place or size; a note just
    opened in the tab shows its frame only once in place (openingStep). Lines the note
@@ -1388,7 +1368,7 @@ module.exports = class MarkdownMinimap extends Plugin {
    frontmatter under a collapsed Properties block, which keeps one row,
    %% comments in Reading view) take no rows on the strip, so the strip
    matches the screen (NoteMinimaps.applyLayout). When the note is taller
-   than the strip, the strip scrolls with the note (as in VS Code), so the
+   than the strip, the strip scrolls with the note, so the
    frame always stays on it. A click off the frame brings the line drawn
    under the pointer to the middle of the tab; dragging the frame moves the
    note with it; the wheel over the strip scrolls the note. A label beside
@@ -1402,8 +1382,8 @@ module.exports = class MarkdownMinimap extends Plugin {
    as inline padding on the strip's side (paddingInlineStart or End), so no text is hidden under the strip: app.css
    gives a markdown view's .view-content padding: 0, which an inline style
    overrides, and box-sizing is border-box everywhere. The strip is not
-   inside the content on purpose: Interface Tweaks' zoom button sets CSS
-   zoom on every child of the content (ZoomButton.applyCssZoom), which would scale the
+   inside the content on purpose: a zoom button may set CSS
+   zoom on every child of the content, which would scale the
    strip past its reserved width.
 
    Which line is at the top of the tab:
@@ -3381,7 +3361,7 @@ class NoteMinimaps {
   /* The wheel over the strip scrolls the note, as over the note itself.
      deltaMode says the unit of deltaY: px, lines or pages (MDN:
      WheelEvent.deltaMode). Ctrl + wheel is left alone: it is the zoom
-     (Interface Tweaks' zoom button, and Obsidian's own). */
+     (Obsidian's own, or a plugin's). */
   onWheel(state, event) {
     const mode = this.modeOf(state);
     if (!mode || event.ctrlKey) return;
