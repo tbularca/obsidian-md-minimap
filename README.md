@@ -143,6 +143,10 @@ The plugin has no build step: `main.js` is the source. Settings are saved by Obs
 
 The plugin is developed inside the vault, in `.obsidian/plugins/obsidian-md-minimap/`. This repository is a copy synced from there; changes made here directly are overwritten by the next sync.
 
+## Credits
+
+The look of the settings pages is inspired by [Callout Studio](https://github.com/Callout-Studio/obsidian) by Niv Libovitch, released under the [BSD Zero Clause License (0BSD)](https://github.com/Callout-Studio/obsidian/blob/HEAD/LICENSE).
+
 ## License
 
 [MIT](LICENSE)
