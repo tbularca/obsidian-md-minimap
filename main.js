@@ -1,6 +1,6 @@
 /* Markdown Minimap (2026-12-01):
    a minimap beside every note, with a toggle and its sub-settings in
-   Settings > Markdown Minimap.
+   Settings > Markdown Minimap, where a sample note shows them at work.
 
    How the toggle works: CSS_NOTE_MINIMAP is a <style> element, present in
    the page only while the toggle is on, rebuilt from the settings on every
@@ -23,15 +23,20 @@
    own toggle and an opacity slider; details above MINIMAP_BLOCK_COLOR.
 
    Colors (2026-12-26): every part of the minimap can get another
-   color, in the Colors tab of the settings (MinimapSettingTab); details
-   above MINIMAP_COLOR_PARTS.
+   color, on the Colors page of the settings (MinimapSettingTab), in a
+   window with a live preview; details above MINIMAP_COLOR_PARTS.
+
+   Row height, characters per row, figure height, scroll speed, the label,
+   the glide and what a new note starts with (2026-12-30, ticket
+   #192): settings; details above MINIMAP_ROW_HEIGHT and NoteMinimaps.
 
    ## Files and checking a change
 
    Settings are read and written with loadData() / saveData(): the file
    data.json beside this one. The settings keys are the `key` fields of the
-   GROUPS table, minimapColors (MINIMAP_COLOR_PARTS) and noteState
-   (NoteFlags).
+   GROUPS table, minimapColors (MINIMAP_COLOR_PARTS), disabledCommands
+   (PluginCommands) and noteState (NoteFlags). Earlier versions of the
+   settings are in settings-backups.json (SettingsBackups).
 
    There is no node on this machine. `gjs main.js` parses the whole file
    before running it: a SyntaxError means broken code, while
@@ -44,7 +49,7 @@
    the end of "description", and starts its message with it (2026-12-02): the minor number when the commit adds or changes a feature
    (1.0.0 -> 1.1.0), only the patch number when it holds fixes alone
    (1.1.0 -> 1.1.1). */
-const { Plugin, PluginSettingTab, Setting, MarkdownView, Notice, Modal, SearchComponent } = require("obsidian");
+const { Plugin, PluginSettingTab, Setting, MarkdownView, Notice, Modal, Component, MarkdownRenderer, SettingGroup, AbstractInputSuggest, setIcon } = require("obsidian");
 /* Obsidian's own MathJax, for $...$ in the minimap's heading label
    (2026-12-06): renderMath(source, display) returns the rendered
    element and finishRenderMath() completes the render; both are in the
@@ -187,9 +192,10 @@ function isUsableEditor(cm) {
 // ---- shared: note-flags ----
 /* Per-note on/off flags kept across restarts (2026-12-02): the paths
    of the notes that have a flag, saved in data.json under
-   settings[NOTE_STATE_KEY][name]. They are not settings, so "Reset all"
-   keeps them (TweaksSettingTab.resetAll). A renamed note keeps its flag,
-   a deleted one loses it. NOTE_STATE_KEY is in the settings-tab block, which keeps it on a reset. */
+   settings[NOTE_STATE_KEY][name]. They are not settings: a reset,
+   an import and a restore keep them (replaceSettings in the plugin-settings
+   block), and no backup or export has them. A renamed note keeps its flag,
+   a deleted one loses it. NOTE_STATE_KEY is in the settings-tab block. */
 class NoteFlags {
   // name: the list's key under NOTE_STATE_KEY; onRename: called when a flagged note was renamed
   constructor(plugin, name, onRename) {
@@ -246,6 +252,8 @@ class NoteFlags {
    the tooltip keeps the size Obsidian placed it by. Inline styles, so it
    needs no tweak's CSS to be on. Always on: only body's own children are
    watched (not its subtree, which would see every change in the app).
+   Settings opens in a window of its own, with its own body, which watch()
+   adds (2026-12-30).
    A tooltip already rebuilt has no text left to rebuild (styleTooltip),
    so a second observer of this class leaves it alone. */
 const STYLED_TOOLTIP_CLASS = "interface-tweaks-styled-tooltip";
@@ -255,18 +263,24 @@ class StyledTooltips {
     this.tooltipEl = null; // the styled tooltip being watched for new text
     this.bodyObserver = new MutationObserver((mutations) => this.onBodyChange(mutations));
     this.tooltipObserver = new MutationObserver(() => this.styleTooltip(this.tooltipEl));
-    this.bodyObserver.observe(document.body, { childList: true });
+    this.watch(document);
     plugin.register(() => {
       this.bodyObserver.disconnect();
       this.tooltipObserver.disconnect();
     });
   }
 
+  /* Watch a window's document too. Asked for again, it changes nothing (MDN,
+     MutationObserver.observe), and a closed window is not kept alive. */
+  watch(doc) {
+    this.bodyObserver.observe(doc.body, { childList: true });
+  }
+
   // A styled tooltip was added: style it and watch it for new text while it shows
   onBodyChange(mutations) {
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes) {
-        if (!(node instanceof HTMLElement) || !node.classList.contains(STYLED_TOOLTIP_CLASS)) continue;
+        if (!node.instanceOf(HTMLElement) || !node.classList.contains(STYLED_TOOLTIP_CLASS)) continue;
         this.tooltipObserver.disconnect();
         this.tooltipEl = node;
         this.styleTooltip(node);
@@ -304,28 +318,161 @@ class StyledTooltips {
 }
 // ---- end shared: styled-tooltips ----
 
-// ---- shared: settings-tab ----
-/* The settings framework (2026-12-02): a tab row of groups,
-   info buttons, the reset-all modal, requirement lines. Defined outside this
-   block: GROUPS (its settings), ITEMS and DEFAULTS (built from GROUPS)
-   and RESET_ALL_TEXT (the warning in the reset-all modal); the tab reads
-   plugin.settings, plugin.save() and plugin.manifest.name. */
+// ---- shared: color-value ----
+/* A color in the settings (2026-12-30). A color value is:
+   - a string: any CSS color, or the name of one of the plugin's presets
+     (id -> { name, css }); the same in light and dark mode, at full strength;
+   - or { base, light, dark, strength }: base as above; light and dark, both
+     optional, replace it in that mode; strength, a whole percent, mixes the
+     color with transparent.
+   No value, or one with an invalid part, means the default color. */
+const COLOR_FULL_STRENGTH = 100; // %
 
-/* GROUPS: every tweak, grouped as in the settings tab. The settings tab, the
+/* Whether the text is one CSS color. CSS.supports closes an open "rgb(" or
+   comment by itself; in a style sheet it would swallow the rules after it.
+   It also accepts nearly anything beside a var(), so only the characters of
+   a color pass, and no address: the text can come from an imported file. */
+function isCssColor(text) {
+  const isClosed = text.split("(").length === text.split(")").length && !text.includes("/*");
+  const isPlain = /^[\p{L}\w\s#%.,()+*/-]+$/u.test(text) && !/url\(/i.test(text);
+  return isClosed && isPlain && CSS.supports("color", text);
+}
+
+// A color value as { base, light, dark, strength }, all four filled in; null when there is none or it is invalid
+function colorParts(value, presets = {}) {
+  const { base, light, dark, strength } = typeof value === "string" ? { base: value } : (value ?? {});
+  const [baseText, lightText, darkText] = [base, light ?? base, dark ?? base].map((color) =>
+    typeof color === "string" ? color.trim() : ""
+  );
+  const isColor = (text) => Object.hasOwn(presets, text) || isCssColor(text);
+  if (![baseText, lightText, darkText].every(isColor)) return null;
+  const percent = strength ?? COLOR_FULL_STRENGTH;
+  if (!Number.isInteger(percent) || percent < 0 || percent > COLOR_FULL_STRENGTH) return null;
+  return { base: baseText, light: lightText, dark: darkText, strength: percent };
+}
+
+// The parts as the shortest color value: a plain string when only one color is set
+function shortColorValue({ base, light, dark, strength }) {
+  // A base neither mode uses says nothing: the light color takes its place
+  const usedBase = base === light || base === dark ? base : light;
+  const value = { base: usedBase };
+  if (light !== usedBase) value.light = light;
+  if (dark !== usedBase) value.dark = dark;
+  if (strength !== COLOR_FULL_STRENGTH) value.strength = strength;
+  return Object.keys(value).length === 1 ? usedBase : value;
+}
+
+/* A color value as one CSS color, which follows light and dark mode by
+   itself: light-dark() reads the color-scheme that .theme-light and
+   .theme-dark set (1.16.2 app.css). null: no value, use the default. */
+function colorCss(value, presets = {}) {
+  const parts = colorParts(value, presets);
+  if (parts === null) return null;
+  const cssOf = (text) => (Object.hasOwn(presets, text) ? presets[text].css : text);
+  const light = cssOf(parts.light);
+  const dark = cssOf(parts.dark);
+  const color = light === dark ? light : `light-dark(${light}, ${dark})`;
+  if (parts.strength === COLOR_FULL_STRENGTH) return color;
+  return `color-mix(in srgb, ${color} ${parts.strength}%, transparent)`;
+}
+
+/* The numbers behind a CSS color, for a canvas or WebGL, which know neither
+   variables nor modes: { hex: "#rrggbb", alpha: 0 to 1 }, as the color looks
+   inside el now; null when a variable in it is missing, or el is in no
+   window. It costs a style calculation: keep the result until "css-change".
+   Relative color syntax makes the browser answer in one form, color(srgb ...);
+   background-color, because it is not inherited, so a missing variable gives
+   no color instead of the parent's. */
+const RESOLVED_COLOR = /^color\(srgb (\S+) (\S+) (\S+?)(?: \/ (\S+))?\)$/;
+
+function resolveCssColor(el, css) {
+  const probeEl = el.createSpan();
+  probeEl.style.display = "none";
+  probeEl.style.backgroundColor = `rgb(from ${css} r g b / alpha)`;
+  const match = RESOLVED_COLOR.exec(el.win.getComputedStyle(probeEl).backgroundColor);
+  probeEl.remove();
+  if (match === null) return null;
+  // A wide-gamut color can lie outside 0 to 1
+  const toByte = (level) => Math.round(Math.min(Math.max(Number(level), 0), 1) * 255);
+  const bytes = match.slice(1, 4).map(toByte);
+  return {
+    hex: `#${bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("")}`,
+    alpha: match[4] === undefined ? 1 : Number(match[4]),
+  };
+}
+// ---- end shared: color-value ----
+
+// ---- shared: settings-tab ----
+/* The settings framework (2026-12-02; pages and boxes 2026-12-30): a
+   page per group with an example on top, info buttons, the reset-all modal,
+   requirement lines; since the same day also reset arrows only where there
+   is something to reset, a page for the commands, export, import and
+   earlier versions of the settings, and links to GitHub.
+   Defined outside this block: GROUPS (its settings), ITEMS and DEFAULTS
+   (built from GROUPS), GROUPS_HEADING (the title above the groups on the
+   first page), RESET_ALL_TEXT (what the reset-all window says) and REPO_URL
+   (the repository on GitHub, without a slash at the end); the tab reads plugin.settings,
+   plugin.manifest, plugin.backups, plugin.pluginCommands and calls
+   plugin.save() and plugin.replaceSettings(). */
+
+/* GROUPS: every tweak, grouped as in the settings. The settings pages, the
    defaults and the <style> elements are all built from this table, so a new
    tweak is one new item there (plus its CSS builder or its code).
 
+   A group: name, desc (one line under its name on the first page), items
+   and, where the settings can be shown at work, preview: the example at the
+   top of its page (SettingsPreview). A preview:
+   - draw: a function (plugin, sampleEl) that fills sampleEl and returns
+     { refresh, release, shrink }, all optional. refresh brings the sample
+     in line with the settings; release frees what the sample holds outside
+     its elements; shrink(share) is for `stays`. draw runs before the page is in
+     the window, so sizes and
+     computed colors are read in refresh, which runs right after;
+   - isShown: a function (plugin), false while there is nothing to show;
+     without it the example always shows;
+   - stays: true keeps it in view while the settings under it are scrolled,
+     in a small version that shrink lays out (keepInView), for a page
+     longer than the window.
+
    An item:
    - key: its name in the settings (data.json);
-   - name, desc: the texts of its row in the settings tab;
+   - name, desc: the texts of its row in the settings;
    - type: "dropdown" for a choice from `options` (value: label); without a
      type the item is an on/off toggle;
    - default: the dropdown's starting option; for a toggle, `false` starts it
      off (a toggle without `default` starts on);
+   - heading: the title above the item's box, one to three words in sentence
+     case. It names the subject of that box and of the ones after it, up to
+     the next heading, and is not the name of the first row. An item with a
+     heading starts a new box;
+   - endsExample: true on an item with a heading, when its settings and the ones
+     under it change nothing in the example above: it leaves there (`stays`);
    - css: a function (settings) => CSS text, in the page while the item is on;
-   - sliders, texts: numbers and text fields shown under the toggle while it
-     is on, each with its own key, name and default (a slider also unit, min,
-     max, step; a text field also desc). */
+   - sliders, dropdowns, colors, lists: settings shown under the toggle
+     while it is on, each with its own key, name and default, and optional
+     short and desc like an item's. A slider also has unit, min, max, step; a
+     dropdown options.
+
+   A color: a swatch that opens ColorWindow. Its value is a color value
+   (colorParts). default: what is saved without a choice, usually nothing;
+   defaultColor: the color value used then. part: the setting is an object of
+   color values and this is the one under that name (key.part), there only
+   while it is not on its default. presets, hasStrength, title: as in
+   ColorWindow; drawPreview: as there, called with (boxEl, plugin).
+
+   A list: an array, with a row to add an entry and a box with the entries,
+   which can be dragged and deleted. It has
+   - clean: a function (text, plugin) that gives the entry's text as saved,
+     "" when there is nothing usable in it;
+   - choices: a function (plugin), the texts offered while typing;
+   - placeholder, addText (the reason shown for an empty field), emptyText
+     (shown in an empty list);
+   - for entries that are more than their text: textOf(entry); idOf(text),
+     equal for texts that mean the same; add(text, plugin), which saves the
+     new entry itself; describe(entry, plugin), a line under its name;
+     drawEntry(row, entry, replace, plugin), controls on its row, where
+     replace(changed) saves the entry changed; fullText(entry), all of the
+     entry in words, where a change of the settings is listed. */
 
 const MET_MARK = "✓"; // check mark
 const MISSING_MARK = "✗"; // ballot x
@@ -333,49 +480,100 @@ const MISSING_MARK = "✗"; // ballot x
 // Key of the per-note flags in data.json (NoteFlags): not settings, so Reset all keeps them
 const NOTE_STATE_KEY = "noteState";
 
-// The sliders, text fields and dropdowns shown under an item's toggle
-const subSettings = (item) => [...(item.sliders || []), ...(item.texts || []), ...(item.dropdowns || [])];
+// The settings shown under an item's toggle
+const subSettings = (item) => [
+  ...(item.dropdowns || []),
+  ...(item.sliders || []),
+  ...(item.colors || []),
+  ...(item.lists || []),
+];
 
-const SUB_SETTING_INDENT = "2em"; // sliders, text fields and dropdowns sit indented under their toggle
-const SUB_SETTING_BAR = "3px solid var(--interactive-accent)"; // left edge that ties a sub-setting to its toggle
-const TEXT_INPUT_WIDTH = "22em";
+/* A default as a new value: an array or object from DEFAULTS itself would be
+   shared with the settings, and a change to one would change the other */
+const freshDefault = (value) => structuredClone(value);
+
+// The color value saved for a color setting (see GROUPS); null while it is on its default
+function savedColor(settings, { key, part, default: savedDefault }) {
+  const saved = part === undefined ? settings[key] : settings[key]?.[part];
+  return saved === undefined || saved === savedDefault ? null : saved;
+}
+
+// What to save under the color setting's key once its color is value; null: back to the default
+function settingWithColor(settings, { key, part, default: savedDefault }, value) {
+  if (part === undefined) return value ?? freshDefault(savedDefault);
+  const colors = { ...settings[key] };
+  if (value === null) delete colors[part];
+  else colors[part] = value;
+  return Object.keys(colors).length > 0 ? colors : undefined; // undefined: the key is left out of data.json
+}
+
+// The operations on a list setting; each gives a new array, since code that follows a list compares arrays
+const listWithout = (entries, index) => entries.toSpliced(index, 1);
+const listReplaced = (entries, index, entry) => entries.with(index, entry);
+const listMoved = (entries, from, to) => entries.toSpliced(from, 1).toSpliced(to, 0, entries[from]);
+
+const listTextOf = (list, entry) => (list.textOf ? list.textOf(entry) : entry);
+
+// Why a cleaned text cannot become an entry of the list, or null when it can
+function listRefusal(list, entries, text) {
+  if (text === "") return list.addText;
+  const idOf = list.idOf ?? ((entryText) => entryText);
+  const isListed = entries.some((entry) => idOf(listTextOf(list, entry)) === idOf(text));
+  return isListed ? `${text} is already in the list.` : null;
+}
+
+const LIST_INPUT_WIDTH = "12em"; // a wider one wraps the row when it shows an error, limited to half the box (1.16.2 app.css)
 const RESET_ICON = "lucide-rotate-ccw";
 const MISSING_PLUGIN_OPACITY = "0.5"; // a row with a missing requirement
-
-const TAB_GAP = "6px"; // space between the tab buttons
-const TAB_BAR_MARGIN = "12px"; // space under the search bar and under the tab bar
-const ACTIVE_TAB_CLASS = "mod-cta"; // Obsidian's accent button (1.15.1 app.css)
 const INFO_ICON = "info"; // the button whose tooltip holds a setting's full explanation (Lucide, in Obsidian 1.15.1)
 const INFO_TOOLTIP_DELAY_MS = 500; // hover time before that tooltip shows (2026-12-02)
 const WIDE_TOOLTIP_CLASS = "mod-wide"; // Obsidian's wider tooltip, 400 px (1.15.1 app.css: .tooltip.mod-wide)
 const WARNING_BUTTON_CLASS = "mod-warning"; // Obsidian's red button (1.15.1 app.css: button.mod-warning)
 const SLIDER_SAVE_DELAY_MS = 300; // a dragged slider is saved once it rests this long (saveSliderSoon)
+const CSS_UNIT = /^(?:px|r?em|%)$/; // written right after the number; any other unit is a word
 
-/* The confirmation asked after a click on "Reset all settings" (2026-12-01: a red button, checked after the press). An Obsidian Modal, not
-   window.confirm(), so it looks like the rest of the app. onConfirm runs only
-   on the red button; Cancel, Esc or a click outside close it with no change. */
-class ResetAllModal extends Modal {
-  // pluginName: shown in the title (the plugin's manifest name)
-  constructor(app, pluginName, onConfirm) {
-    super(app);
-    this.pluginName = pluginName;
-    this.onConfirm = onConfirm;
+// A slider's value with its unit: "28px", "6 letters"
+const sliderText = ({ unit }, value) => `${value}${CSS_UNIT.test(unit) ? "" : " "}${unit}`;
+
+/* A color input on a row. Obsidian's component reports a color only once
+   the picker closes ("change", 1.15.1 app.js); the element's own "input"
+   event reports it while it is dragged (MDN: input type="color"). */
+function addLiveColorPicker(row, color, onPick) {
+  row.addColorPicker((picker) => picker.setValue(color).onChange(onPick));
+  const inputEl = row.controlEl.querySelector('input[type="color"]');
+  inputEl?.addEventListener("input", () => onPick(inputEl.value));
+}
+
+/* The choices of a list's text field, shown under it while it is typed in
+   (AbstractInputSuggest, public API). A click on one, or Enter, adds it. */
+class ListSuggest extends AbstractInputSuggest {
+  // getChoices(): the texts to offer; onPick(text): one was chosen
+  constructor(app, inputEl, getChoices, onPick) {
+    super(app, inputEl);
+    this.getChoices = getChoices;
+    this.onPick = onPick;
+    this.choices = null; // collected at the first letter, and anew after the field was left
+    inputEl.addEventListener("blur", () => (this.choices = null));
   }
 
-  onOpen() {
-    this.titleEl.setText(`Reset all ${this.pluginName} settings?`);
-    this.contentEl.createEl("p", { text: RESET_ALL_TEXT }); // each plugin's own warning
-    const buttons = this.contentEl.createDiv({ cls: "modal-button-container" }); // Obsidian's modal button row
-    buttons.createEl("button", { text: "Cancel" }).addEventListener("click", () => this.close());
-    const confirmButton = buttons.createEl("button", { text: "Reset all", cls: WARNING_BUTTON_CLASS });
-    confirmButton.addEventListener("click", async () => {
-      this.close();
-      await this.onConfirm();
-    });
+  // The choices with the typed text in them, those that start with it first
+  getSuggestions(query) {
+    const typed = query.trim().toLowerCase();
+    const positionOf = (choice) => choice.toLowerCase().indexOf(typed);
+    this.choices ??= this.getChoices();
+    const matching = this.choices.filter((choice) => positionOf(choice) >= 0);
+    return matching.sort((first, second) => positionOf(first) - positionOf(second) || first.localeCompare(second));
   }
 
-  onClose() {
-    this.contentEl.empty();
+  renderSuggestion(choice, el) {
+    el.setText(choice);
+  }
+
+  selectSuggestion(choice) {
+    this.choices = null; // the one picked may be no choice any more
+    this.setValue(choice);
+    this.close();
+    this.onPick(choice);
   }
 }
 
@@ -383,148 +581,804 @@ class ResetAllModal extends Modal {
    (what it does, then titled blocks, "" between blocks); "" for none */
 const descText = (desc) => (Array.isArray(desc) ? desc.join("\n") : desc || "");
 
-// Whether a search finds this item: its group, name, description or a sub-setting's name
-function itemMatches(group, item, query) {
-  const texts = [group.name, item.name, item.short || "", descText(item.desc), ...subSettings(item).map((sub) => sub.name)];
-  return texts.some((text) => text.toLowerCase().includes(query));
+// The one line of explanation a row shows: its summary, else the explanation's first line
+const shortText = (short, desc) => short ?? descText(desc).split("\n")[0];
+
+// Turn an Obsidian settings box (.setting-items, 1.16.2 app.css) into the box of an example: an outline, no fill
+function outlinePreviewBox(boxEl) {
+  boxEl.style.backgroundColor = "transparent";
+  boxEl.style.border = "1px solid var(--background-modifier-border)";
 }
 
-/* The plugin's tab in Settings, drawn from GROUPS (2026-11-22:
-   one tab per group, so each page stays short). At the top, always shown
-   (2026-12-01): a search field over every group and a red "Reset all
-   settings" button. Under it the body (bodyEl): with an empty search, a bar
-   with one button per group, then the open group's items; with a search, the
-   matching items of every group under their group's heading. A row per item,
-   and under an item that is on, a row per dropdown, text field and slider,
-   each with a reset button. The open tab and the search text are remembered
-   while Obsidian runs (activeGroup, query), not saved. Typing redraws only
-   the body, so the search field keeps the focus. 2026-12-02: the
-   tabs stand in one row (addTabBar); every row
-   shows a one-line summary, and its info button the full explanation on
-   hover (describeRow). */
+// Room for the settings under an example that stays in view, about two rows; with less, it scrolls away
+const ROOM_UNDER_EXAMPLE_PX = 240;
+const SMALL_EXAMPLE_PADDING_PX = 8; // inside the box of a small example
+const SMALL_EXAMPLE_ZOOM = 0.88; // of a small example that has no sizes of its own (2026-12-30: a bit smaller)
+const PAGE_END_PX = 40; // this near its end, a page counts as scrolled to the last settings
+const SMALL_EXAMPLE_GAP_PX = 4; // between the title bar and that box, where the heading was
+const EXAMPLE_GLIDE_MS = 90; // in this time an example covers about two thirds of the way to its new size
+const EXAMPLE_FRAME_MAX_MS = 40; // a late frame counts as this long, so the glide does not jump
+const EXAMPLE_GLIDE_END = 0.004; // of the whole way: this near, it is there
+const STAYING_EXAMPLE = "data-staying-example"; // on the box of every example of the page that stays
+
+const EXAMPLE_ROOM = "data-example-room"; // on the empty element at the end of a page (addRoom)
+const EXAMPLE_END = "data-example-end"; // on the first box of settings that change nothing in the example above
+
+// Mark the box of a row as such; the row can be drawn before it is in its box
+function markExampleEnd(row) {
+  const mark = () => row.settingEl.closest(".setting-group")?.setAttribute(EXAMPLE_END, "");
+  mark();
+  Promise.resolve().then(mark);
+}
+
+// A size on its way from full (share 0) to small (share 1)
+const sizeBetween = (full, small, share) => full + (small - full) * share;
+
+/* Keep an example's box in view, right under the page's title bar, which
+   Obsidian holds at the top the same way (.setting-page-titlebar, 1.16.2
+   app.css), and make it smaller while the page is scrolled (2026-12-30: big at the top, then gradually the small version, which
+   stays). It loses as many px as the page has moved, and its margin takes
+   them over: the rows under it keep their places on the page, and none is
+   covered before the example has its small size. In a low window it keeps
+   its size and scrolls away with the rest.
+
+   One step of a mouse wheel moves the page by a large part of that way, so
+   the example glides to its new size over a few frames. Until it is there
+   its margin still makes up for its height. With reduced motion it has the
+   new size at once.
+
+   On a page with several examples, the next one pushes this one out under
+   the title bar and takes its place, so the one in view is the one of the
+   settings under it. Settings that change nothing in it send it away as they
+   reach it (2026-12-30; `endsExample` in GROUPS): it glides out, and comes back
+   when they have gone down again.
+
+   A page that ends before its last example has its small size gets the
+   missing room at its end, or the example would stop half way.
+
+   shrinkSample(share) lays the sample out between its full size (0) and its
+   small one (1); its height has to follow the share evenly. Called once the
+   page is in the window; returns { update, release }: update after the
+   sample changed, release undoes it all. */
+function keepInView(rowEl, shrinkSample) {
+  const groupEl = rowEl.closest(".setting-group");
+  const itemEl = rowEl.closest(".setting-item");
+  const pageEl = rowEl.closest(".vertical-tab-content"); // the part that scrolls
+  if (!groupEl || !itemEl || !pageEl) return { update: () => {}, release: () => {} };
+  const titleBarEl = pageEl.querySelector(".setting-page-titlebar");
+  const headingEl = groupEl.querySelector(":scope > .setting-item-heading");
+  const { win } = groupEl;
+  const heightOf = (el) => el.getBoundingClientRect().height;
+
+  let share = null; // as laid out now
+  let sizes = null; // set by measure
+  let gone = 0; // how far it is out at settings that change nothing in it: 0 in its place, 1 out of view
+  groupEl.setAttribute(STAYING_EXAMPLE, "");
+  // One for all examples of the page. It stays when they are released: the page
+  // may only be drawn again in its place
+  const roomEl = pageEl.querySelector(`[${EXAMPLE_ROOM}]`) ?? pageEl.createDiv({ attr: { [EXAMPLE_ROOM]: "" } });
+
+  /* What ends this example: the next one that stays, or the settings that
+     change nothing in it. top: where it is now, in px from the top of the page's view */
+  const nextEnd = () => {
+    const boxEls = [...pageEl.querySelectorAll(`[${STAYING_EXAMPLE}], [${EXAMPLE_END}]`)].filter((el) => heightOf(el) > 0);
+    const nextEl = boxEls[boxEls.indexOf(groupEl) + 1];
+    if (!nextEl) return { top: Infinity, isExample: false };
+    const top = nextEl.getBoundingClientRect().top - pageEl.getBoundingClientRect().top;
+    return { top, isExample: nextEl.hasAttribute(STAYING_EXAMPLE) };
+  };
+  const isLastExample = () => [...pageEl.querySelectorAll(`[${STAYING_EXAMPLE}]`)].at(-1) === groupEl;
+  const setShare = (newShare) => {
+    if (newShare === share) return;
+    share = newShare;
+    const isFull = share === 0;
+    itemEl.style.padding = isFull ? "" : `${sizeBetween(sizes.padding, SMALL_EXAMPLE_PADDING_PX, share)}px`;
+    if (headingEl) {
+      Object.assign(headingEl.style, {
+        height: isFull ? "" : `${sizeBetween(sizes.heading, 0, share)}px`,
+        minHeight: isFull ? "" : "0",
+        marginBottom: isFull ? "" : `${sizeBetween(sizes.headingGap, SMALL_EXAMPLE_GAP_PX, share)}px`,
+        overflow: isFull ? "" : "hidden",
+        opacity: isFull ? "" : String(Math.max(0, 1 - 2 * share)), // gone before its box cuts the letters
+      });
+    }
+    shrinkSample(share);
+  };
+
+  // ms: the time since the last step of a glide; without it, straight to the
+  // size for this place on the page
+  const place = (ms = Infinity) => {
+    // A value on its way to a goal, after this step; exactly the goal once it is near
+    const glided = (value, goal) => {
+      const left = (goal - value) * Math.exp(-ms / EXAMPLE_GLIDE_MS);
+      return Math.abs(left) < EXAMPLE_GLIDE_END ? goal : goal - left;
+    };
+    const { top, start, way, full, gap } = sizes;
+    const small = full - way;
+    const hasRoom = pageEl.clientHeight - top - small >= ROOM_UNDER_EXAMPLE_PX;
+    const goal = hasRoom && way > 0 ? Math.min(1, Math.max(0, (pageEl.scrollTop - start) / way)) : 0;
+    const newShare = glided(share, goal);
+    // Too much room first: with too little for a moment, a page near its end is
+    // scrolled back by the browser
+    if (newShare !== share) groupEl.style.marginBottom = `${full + gap}px`;
+    setShare(newShare);
+    sizes.height = heightOf(groupEl);
+    /* The next box's margin joins this one, so its size is added to what the
+       example gave up. Set before the page's length is read below */
+    groupEl.style.marginBottom = share > 0 ? `${full - sizes.height + gap}px` : "";
+    const next = nextEnd();
+    const overlap = hasRoom ? Math.max(0, top + sizes.height - next.top) : 0;
+    // The last settings of a page cannot come up to the example: they count as
+    // reached at the page's end
+    const scrollLeft = pageEl.scrollHeight - pageEl.clientHeight - pageEl.scrollTop;
+    const isAtLast = next.top < Infinity && scrollLeft <= PAGE_END_PX && pageEl.scrollTop > start && share === goal;
+    const goneGoal = !next.isExample && hasRoom && (overlap > 0 || isAtLast) ? 1 : 0;
+    gone = glided(gone, goneGoal);
+    const pushed = next.isExample ? overlap : gone * sizes.height; // px it is moved up
+    Object.assign(groupEl.style, {
+      position: hasRoom ? "sticky" : "",
+      top: hasRoom ? `${top - pushed}px` : "",
+      // What is above the title bar's lower edge is cut off; its shadow, under it, is not
+      clipPath: pushed > 0 ? `inset(${pushed}px 0 calc(-1 * var(--size-4-4)))` : "",
+      visibility: pushed >= sizes.height ? "hidden" : "",
+      zIndex: hasRoom ? "1" : "", // over the rows that pass under it
+      backgroundColor: hasRoom ? "var(--settings-background)" : "",
+      boxShadow: hasRoom ? "0 var(--size-4-2) var(--size-4-2) 0 var(--settings-background)" : "",
+    });
+    // A row reached with the keyboard stops under the example that is in view
+    // now, not behind it
+    const isInView = pageEl.scrollTop >= start && pushed < sizes.height;
+    if (isInView) pageEl.style.scrollPaddingTop = hasRoom ? `${top + small}px` : "";
+    return share === goal && gone === goneGoal;
+  };
+
+  // Only for the last example, and not on a page that ends before the example
+  // reaches the title bar
+  const addRoom = () => {
+    if (!isLastExample()) return;
+    const { start, way, top, full } = sizes;
+    const scrollMax = pageEl.scrollHeight - roomEl.offsetHeight - pageEl.clientHeight;
+    const missing = Math.ceil(start + way - scrollMax);
+    const stays = pageEl.clientHeight - top - (full - way) >= ROOM_UNDER_EXAMPLE_PX;
+    const isNeeded = stays && missing > 0 && scrollMax > start;
+    // Never less than the page is scrolled into now: while a page is drawn
+    // again, its last example can still be missing
+    const room = Math.max(isNeeded ? missing : 0, Math.ceil(pageEl.scrollTop - scrollMax));
+    roomEl.style.height = room > 0 ? `${room}px` : "";
+  };
+
+  // Lay the example out at both ends to learn its two heights
+  const measure = () => {
+    share = null;
+    setShare(0);
+    Object.assign(groupEl.style, { position: "", marginBottom: "" });
+    const top = titleBarEl?.offsetHeight ?? 0;
+    const full = heightOf(groupEl);
+    const nextEl = groupEl.nextElementSibling;
+    sizes = {
+      top,
+      full,
+      gap: nextEl ? parseFloat(win.getComputedStyle(nextEl).marginTop) || 0 : 0,
+      padding: parseFloat(win.getComputedStyle(itemEl).paddingTop) || 0,
+      heading: headingEl?.offsetHeight ?? 0,
+      headingGap: headingEl ? parseFloat(win.getComputedStyle(headingEl).marginBottom) || 0 : 0,
+      // How far the page is scrolled when the example reaches the title bar
+      start: groupEl.getBoundingClientRect().top - pageEl.getBoundingClientRect().top + pageEl.scrollTop - top,
+      pageWidth: pageEl.clientWidth,
+      pageHeight: pageEl.clientHeight,
+    };
+    // Room for the page to stay as tall as it was, or a page scrolled to its
+    // end would move
+    groupEl.style.marginBottom = `${full}px`;
+    setShare(1);
+    sizes.way = full - heightOf(groupEl);
+    place();
+    addRoom(); // after place: only now is the page as long as it stays
+    sizes.pageLength = pageEl.scrollHeight;
+  };
+
+  /* Measured again only if the window, the sample or the length of the page
+     is not as it was left. The length changes with the rows a toggle shows or
+     hides, also with those above the example */
+  const isAsMeasured = () =>
+    pageEl.clientWidth === sizes.pageWidth &&
+    pageEl.clientHeight === sizes.pageHeight &&
+    Math.abs(pageEl.scrollHeight - sizes.pageLength) <= 1 &&
+    Math.abs(heightOf(groupEl) - sizes.height) < 1;
+
+  let frame = null; // of the glide, asked for
+  let lastTime = null; // of its last frame; null while it rests
+  const glide = (time) => {
+    frame = null;
+    if (!isAsMeasured()) {
+      measure();
+      lastTime = null;
+      return;
+    }
+    const FIRST_FRAME_MS = 16;
+    const isThere = place(lastTime === null ? FIRST_FRAME_MS : Math.min(EXAMPLE_FRAME_MAX_MS, time - lastTime));
+    lastTime = isThere ? null : time;
+    if (!isThere) askFrame();
+  };
+  const askFrame = () => {
+    frame ??= win.requestAnimationFrame(glide);
+  };
+  // On a scroll, a new size or a changed sample
+  const update = () => {
+    if (!isAsMeasured()) measure();
+    else if (win.matchMedia("(prefers-reduced-motion: reduce)").matches) place();
+    else askFrame();
+  };
+  const observer = new win.ResizeObserver(update);
+  measure();
+  observer.observe(pageEl);
+  observer.observe(groupEl);
+  pageEl.addEventListener("scroll", update, { passive: true });
+  const release = () => {
+    observer.disconnect();
+    if (frame !== null) win.cancelAnimationFrame(frame);
+    pageEl.removeEventListener("scroll", update);
+    setShare(0);
+    groupEl.removeAttribute(STAYING_EXAMPLE);
+    const cleared = ["position", "top", "clipPath", "visibility", "zIndex", "backgroundColor", "boxShadow", "marginBottom"];
+    for (const property of cleared) groupEl.style[property] = "";
+    pageEl.style.scrollPaddingTop = "";
+  };
+  return { update, release };
+}
+
+/* The example at the top of a group's page (2026-12-30): a sample
+   drawn with the plugin's own CSS and functions, so it shows what a change
+   does while a control is dragged. The page is not drawn again for that,
+   so the control keeps its focus.
+
+   Settings opens in a window of its own by default (Obsidian 1.16.2), and
+   Obsidian copies the main window's <style> elements there as they change.
+   It does so in a MutationObserver callback, a microtask; a refresh is a
+   microtask asked for after the change, so it runs once the copy is there. It
+   also runs in a covered window, which gets no animation frames. */
+class SettingsPreview {
+  // minHeight: px kept free until the sample is drawn, so a page drawn again does not jump
+  constructor(plugin, sample, rowEl, minHeight) {
+    this.plugin = plugin;
+    this.sample = sample;
+    this.isQueued = false; // a refresh is on its way
+    this.isReleased = false;
+    this.parts = {}; // what sample.draw returned
+    this.staying = null; // what keepInView returned
+    this.rowEl = rowEl;
+    rowEl.style.minHeight = ""; // from the last example in this row (release)
+    this.el = rowEl.createDiv();
+    Object.assign(this.el.style, { width: "100%", minWidth: "0", minHeight: `${minHeight}px` });
+    try {
+      this.parts = sample.draw(plugin, this.el) ?? {};
+    } catch (error) {
+      this.fail(error);
+    }
+    // The theme changed: a canvas has to be painted in the new colors
+    this.themeRef = plugin.app.workspace.on("css-change", () => this.refreshSoon());
+    this.refreshSoon();
+  }
+
+  // Between full (share 0) and small (1): the sample's own way, or all of it a
+  // little smaller
+  shrink(share) {
+    if (this.parts.shrink) this.parts.shrink(share);
+    else this.el.style.zoom = share === 0 ? "" : String(sizeBetween(1, SMALL_EXAMPLE_ZOOM, share));
+  }
+
+  // Refresh once, however many changes come in the same step
+  refreshSoon() {
+    if (this.isQueued || this.isReleased) return;
+    this.isQueued = true;
+    Promise.resolve().then(() => {
+      this.isQueued = false;
+      return this.refresh();
+    });
+  }
+
+  async refresh() {
+    if (this.isReleased) return;
+    try {
+      await this.parts.refresh?.();
+    } catch (error) {
+      this.fail(error);
+    }
+    if (this.isReleased) return; // the page was left while the sample was drawn
+    this.el.style.minHeight = "";
+    if (!this.sample.stays) return;
+    if (this.staying === null) this.staying = keepInView(this.el, (share) => this.shrink(share));
+    else this.staying.update();
+  }
+
+  // A sample that throws gives way to a line of text; the settings under it go on working
+  fail(error) {
+    if (this.isReleased) return;
+    console.error(`${this.plugin.manifest.name}: could not draw the example`, error);
+    this.releaseParts();
+    this.el.setText("The example could not be drawn.");
+  }
+
+  // Back to its full size and its place on the page
+  stopStaying() {
+    this.staying?.release();
+    this.staying = null;
+  }
+
+  releaseParts() {
+    const { release } = this.parts;
+    this.parts = {};
+    try {
+      release?.();
+    } catch (error) {
+      console.error(`${this.plugin.manifest.name}: could not release the example`, error);
+    }
+  }
+
+  release() {
+    if (this.isReleased) return;
+    this.isReleased = true;
+    this.plugin.app.workspace.offref(this.themeRef);
+    this.stopStaying();
+    this.releaseParts();
+    // The row stays as tall: Obsidian notes the page's scroll position after
+    // this, for the way back to the page
+    this.rowEl.style.minHeight = `${this.rowEl.offsetHeight}px`;
+    this.el.remove();
+  }
+}
+
+/* The plugin's tab in Settings, drawn from GROUPS (2026-12-30: "a lot
+   more professional"). The first page has a box with one row per group,
+   which shows how many of its tweaks are on and opens the group's own
+   page; then the page of the commands, the boxes that export, import,
+   restore and reset the settings, and the links to GitHub. On a group's page the rows
+   stand in boxes: a tweak with settings of its own (subSettings) has a box
+   where these show under its toggle while it is on, and a box more for the
+   entries of a list; the others share one. Above them, a group with a `preview` has its example
+   (SettingsPreview). The titles above the boxes are Obsidian's own group
+   headings (`heading`), hidden together with their box. A setting that is not on its default has a reset
+   arrow (addResetArrow). Every row shows a one-line summary,
+   and its info button the full explanation on hover (describeRow).
+
+   The pages are declared, not drawn by hand (getSettingDefinitions, public
+   API since Obsidian 1.13.0): Obsidian draws the boxes, the arrows, the
+   page titles and the back button, and its own settings search finds the
+   rows. Each row is filled by its `render`. update() draws the open page
+   again in place; refreshDomState() only shows or hides rows. */
 class TweaksSettingTab extends PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
-    this.activeGroup = 0; // index in GROUPS of the open tab
-    this.query = ""; // text in the search field
-    this.bodyEl = null; // everything under the top bar, redrawn by drawBody()
-    this.itemsEl = null; // where the setting rows go (the body)
     this.sliderSaveTimer = null; // pending save of a dragged slider (saveSliderSoon)
+    this.preview = null; // the SettingsPreview of the open page
+    this.previewHeights = new Map(); // sample -> px, its height when it was released last (drawPreview)
+    this.listInputs = new Map(); // a list's key -> the text field of its row, as drawn now
+    this.resetArrows = new Set(); // per arrow on the page, a function that shows or hides it (addResetArrow)
   }
 
   /* Obsidian calls hide() when the tab is left, the Settings window closes
      or the tab is removed (1.15.1 app.js: closeActiveTab and openTab call
-     tab.hide()): a slider save still waiting is done now, never lost */
+     tab.hide()): a slider save still waiting is done now, never lost. The
+     example and the arrows are released here too: Obsidian does not promise
+     to run a row's cleanup when the window itself goes (obsidian.d.ts, render). */
   hide() {
     this.flushSliderSave();
+    this.releasePreview();
+    this.resetArrows.clear();
+    super.hide();
   }
 
-  display() {
-    const { containerEl } = this;
-    containerEl.empty();
-    this.addTopBar();
-    this.bodyEl = containerEl.createDiv();
-    this.drawBody();
+  getSettingDefinitions() {
+    return [
+      { type: "group", id: "groups", heading: GROUPS_HEADING, items: GROUPS.map((group) => this.groupPage(group)) },
+      { type: "group", id: "commands", heading: "Commands", items: [this.commandsPage()] },
+      { type: "group", id: "files", heading: "Import and export", items: [this.exportRow(), this.importRow()] },
+      { type: "group", id: "reset", heading: "Restore and reset", items: [this.restoreRow(), this.resetAllRow()] },
+      { type: "group", id: "footer", items: [this.footerRow()] },
+    ];
   }
 
-  // Search field and reset button: built once per display(), never by drawBody()
-  addTopBar() {
-    const bar = this.containerEl.createDiv();
-    bar.style.display = "flex";
-    bar.style.alignItems = "center";
-    bar.style.gap = TAB_GAP;
-    bar.style.marginBottom = TAB_BAR_MARGIN;
-
-    const search = new SearchComponent(bar)
-      .setPlaceholder("Search all settings")
-      .setValue(this.query)
-      .onChange((value) => {
-        this.query = value;
-        this.drawBody();
-      });
-    search.containerEl.style.flexGrow = "1"; // the field takes the width the button leaves
-
-    const resetButton = bar.createEl("button", { text: "Reset all settings", cls: WARNING_BUTTON_CLASS });
-    resetButton.addEventListener("click", () => new ResetAllModal(this.app, this.plugin.manifest.name, () => this.resetAll()).open());
+  groupPage(group) {
+    return {
+      type: "page",
+      name: group.name,
+      desc: group.desc,
+      displayValue: () => this.groupValue(group),
+      items: [...this.previewBox(group), ...this.groupBoxes(group)],
+    };
   }
 
-  // With a search: the matches of every group. Without: the tab bar, then the open group's settings
-  drawBody() {
-    this.bodyEl.empty();
-    this.itemsEl = this.bodyEl;
-    const query = this.query.trim().toLowerCase();
-    if (query) {
-      this.drawSearchResults(query);
+  // The box with the group's example, first on its page; none for a group without a `preview`
+  previewBox(group) {
+    const sample = group.preview;
+    if (!sample) return [];
+    return [
+      {
+        type: "group",
+        id: "preview",
+        heading: "Example",
+        visible: () => sample.isShown?.(this.plugin) ?? true,
+        items: [
+          {
+            name: "Example",
+            id: "preview",
+            searchable: false, // Obsidian's settings search leaves it out
+            render: (row, box) => this.drawPreview(sample, row, box),
+          },
+        ],
+      },
+    ];
+  }
+
+  // Fill the example's row; returns its cleanup, which Obsidian runs before a redraw and when the page is left
+  drawPreview(sample, row, box) {
+    this.releasePreview();
+    row.infoEl.style.display = "none";
+    row.controlEl.style.display = "none";
+    outlinePreviewBox(box.listEl);
+    const height = this.previewHeights.get(sample) ?? 0;
+    const preview = new SettingsPreview(this.plugin, sample, row.settingEl, height);
+    this.preview = preview;
+    return () => {
+      if (this.preview === preview) this.releasePreview();
+    };
+  }
+
+  releasePreview() {
+    if (this.preview === null) return;
+    this.preview.stopStaying(); // the height kept for the next one is the full one
+    this.previewHeights.set(this.preview.sample, this.preview.el.offsetHeight);
+    this.preview.release();
+    this.preview = null;
+  }
+
+  // A setting on the open page changed: its example follows
+  refreshPreview() {
+    this.preview?.refreshSoon();
+  }
+
+  // What a group's row says on its right: "3 of 5 on"; nothing for a group with no toggle
+  groupValue(group) {
+    const toggles = group.items.filter((item) => item.type !== "dropdown");
+    if (toggles.length === 0) return "";
+    const countOn = toggles.filter((item) => this.plugin.settings[item.key]).length;
+    if (toggles.length === 1) return countOn === 1 ? "On" : "Off";
+    return `${countOn} of ${toggles.length} on`;
+  }
+
+  // The boxes of a group's page, in GROUPS order
+  groupBoxes(group) {
+    const boxes = [];
+    let sharedBox = null; // the box that takes the next tweak without sub-settings
+    for (const item of group.items) {
+      if (subSettings(item).length > 0) {
+        boxes.push(...this.itemBoxes(item));
+        sharedBox = null;
+        continue;
+      }
+      if (sharedBox === null || item.heading !== undefined) {
+        sharedBox = { type: "group", id: item.key, heading: item.heading, items: [] };
+        boxes.push(sharedBox);
+      }
+      sharedBox.items.push(this.itemRow(item));
+    }
+    return boxes;
+  }
+
+  /* The boxes of a tweak with settings of its own. The entries of a list
+     need a box of the type "list" (public API since Obsidian 1.13.0), which
+     gives them the drag handle, the delete button and the keys: arrows to go
+     from one to the next, Alt + arrows to move it, Delete. The row that adds
+     an entry stands above it: the first list's at the end of the tweak's
+     box, any other list's in a box of its own. */
+  itemBoxes(item) {
+    const boxes = [
+      { type: "group", id: item.key, heading: item.heading, items: [this.itemRow(item), ...this.subRows(item)] },
+    ];
+    (item.lists || []).forEach((list, index) => {
+      const addRow = this.subRow(item, list, (row) => this.drawListAdd(row, list));
+      if (index === 0) {
+        boxes[0].items.push(addRow);
+      } else {
+        const isOn = () => Boolean(this.plugin.settings[item.key]);
+        boxes.push({ type: "group", id: `${list.key}-add`, visible: isOn, items: [addRow] });
+      }
+      boxes.push(this.listBox(item, list));
+    });
+    return boxes;
+  }
+
+  itemRow(item) {
+    return {
+      id: item.key,
+      name: item.name,
+      desc: shortText(item.short, item.desc),
+      aliases: subSettings(item).map((sub) => sub.name), // so the search finds them while the toggle is off
+      render: (row) => {
+        if (item.endsExample) markExampleEnd(row);
+        return this.drawItem(row, item);
+      },
+    };
+  }
+
+  // The rows under an item's toggle; its lists are in itemBoxes
+  subRows(item) {
+    return [
+      ...(item.dropdowns || []).map((sub) => this.subRow(item, sub, (row) => this.drawDropdown(row, sub))),
+      ...(item.sliders || []).map((sub) => this.subRow(item, sub, (row) => this.drawSlider(row, sub))),
+      ...(item.colors || []).map((sub) => this.subRow(item, sub, (row) => this.drawColor(row, sub))),
+    ];
+  }
+
+  // One row under an item's toggle, shown while it is on, filled by draw(row)
+  subRow(item, sub, draw) {
+    return {
+      id: sub.part === undefined ? sub.key : `${sub.key}.${sub.part}`,
+      name: sub.name,
+      visible: () => Boolean(this.plugin.settings[item.key]),
+      render: (row) => {
+        draw(row);
+        const isChanged = this.isEntryChanged(subEntry(sub));
+        return this.addResetArrow(row, `Reset ${sub.name} to its default`, isChanged, () => this.resetSettings([sub]));
+      },
+    };
+  }
+
+  // The page with one row per command, made from the commands the plugin has added (PluginCommands)
+  commandsPage() {
+    const { pluginCommands } = this.plugin;
+    const ids = [...pluginCommands.commands.keys()];
+    return {
+      type: "page",
+      id: "commands",
+      name: "Commands and shortcuts",
+      desc: "Turn commands on or off and see their shortcuts.",
+      displayValue: () => {
+        const countOn = ids.filter((id) => pluginCommands.idsInObsidian.has(id)).length;
+        if (ids.length === 1) return countOn === 1 ? "On" : "Off";
+        return `${countOn} of ${ids.length} on`;
+      },
+      items: [{ type: "group", id: "commands", heading: "Palette commands", items: ids.map((id) => this.commandRow(id)) }],
+    };
+  }
+
+  /* A command: its shortcut, a button to the Hotkeys settings and a switch.
+     The button is locked while the command is off, since Obsidian does not
+     list it then. Obsidian draws a tab again each time it is opened, so a
+     shortcut changed in Hotkeys is right on the way back. */
+  commandRow(id) {
+    const { pluginCommands } = this.plugin;
+    const { command, desc } = pluginCommands.commands.get(id);
+    return {
+      id: `command-${id}`,
+      name: command.name,
+      desc,
+      render: (row) => {
+        const isOn = pluginCommands.idsInObsidian.has(id);
+        const shortcut = pluginCommands.shortcutOf(id);
+        if (shortcut !== null) {
+          // The look of a shortcut in Obsidian's own Hotkeys settings (1.16.2 app.css)
+          const shortcutEl = row.controlEl.createSpan({ cls: "setting-hotkey mod-empty", text: shortcut || "No shortcut" });
+          shortcutEl.style.alignSelf = "center";
+          if (!isOn) shortcutEl.style.opacity = MISSING_PLUGIN_OPACITY;
+        }
+        row.addExtraButton((button) =>
+          button
+            .setIcon("keyboard")
+            .setTooltip(`Change the shortcut of ${command.name}`)
+            .setDisabled(!isOn)
+            .onClick(() => pluginCommands.openHotkeys(id))
+        );
+        row.addToggle((toggle) => {
+          toggle.setValue(isOn).onChange((value) => this.switchCommand(id, value));
+          toggle.toggleEl.setAttribute("aria-label", `${command.name}: in the command palette`);
+        });
+      },
+    };
+  }
+
+  async switchCommand(id, isOn) {
+    const others = this.plugin.settings[DISABLED_COMMANDS_KEY].filter((other) => other !== id);
+    await this.setAndSave(DISABLED_COMMANDS_KEY, isOn ? others : [...others, id]);
+    this.update();
+  }
+
+  exportRow() {
+    return {
+      id: "export",
+      name: "Export settings",
+      desc: "Save all settings in a file. Lists in it can hold names of folders and files from this vault.",
+      render: (row) => {
+        row.addButton((button) => button.setButtonText("Export").onClick(() => this.exportSettings()));
+      },
+    };
+  }
+
+  importRow() {
+    return {
+      id: "import",
+      name: "Import settings",
+      desc: "Read the settings from an exported file. You see what changes first.",
+      render: (row) => {
+        row.addButton((button) => button.setButtonText("Import").onClick(() => this.chooseImport(row.settingEl.doc)));
+      },
+    };
+  }
+
+  restoreRow() {
+    return {
+      id: "restore",
+      name: "Restore an earlier version",
+      desc: `The last ${BACKUPS_MAX} versions, saved before the first change of a day and before every reset, import and restore.`,
+      render: (row) => {
+        row.addButton((button) => button.setButtonText("Choose").onClick(() => this.chooseBackup()));
+      },
+    };
+  }
+
+  resetAllRow() {
+    return {
+      id: "reset-all",
+      name: "Reset all settings",
+      desc: "Put every setting of this plugin back to its default.",
+      render: (row) => {
+        row.addButton((button) => button.setButtonText("Reset all").setDestructive().onClick(() => this.askResetAll()));
+      },
+    };
+  }
+
+  // The box about the plugin itself: a row of buttons that open its GitHub pages
+  footerRow() {
+    const pages = [
+      { text: "Open an issue", icon: "bug", url: `${REPO_URL}/issues/new` },
+      { text: "Source code", icon: "github", url: REPO_URL },
+      { text: "License", icon: "scale", url: `${REPO_URL}/blob/HEAD/LICENSE` },
+      { text: `v${this.plugin.manifest.version}`, icon: null, url: `${REPO_URL}/releases` },
+    ];
+    return {
+      id: "footer",
+      name: "About this plugin",
+      searchable: false, // nothing to set here: Obsidian's settings search leaves it out
+      render: (row) => {
+        row.infoEl.style.display = "none";
+        row.controlEl.style.display = "none";
+        const buttonsEl = row.settingEl.createDiv();
+        Object.assign(buttonsEl.style, {
+          display: "flex",
+          flexWrap: "wrap",
+          justifyContent: "center",
+          gap: "var(--size-4-2)",
+          width: "100%",
+        });
+        for (const page of pages) this.addPageButton(buttonsEl, page);
+        return () => buttonsEl.remove(); // Obsidian keeps the row when it draws the page again
+      },
+    };
+  }
+
+  // A button that opens a web page; icon: a Lucide icon in Obsidian 1.16.2, or null
+  addPageButton(parentEl, { text, icon, url }) {
+    const buttonEl = parentEl.createEl("button", { attr: { "aria-label": `${text}: opens GitHub in the browser` } });
+    buttonEl.style.gap = "var(--size-4-2)";
+    if (icon !== null) setIcon(buttonEl.createSpan({ attr: { style: "display: flex" } }), icon);
+    buttonEl.createSpan({ text });
+    buttonEl.addEventListener("click", () => window.open(url));
+  }
+
+  notify(text) {
+    new Notice(`${this.plugin.manifest.name}: ${text}`);
+  }
+
+  async exportSettings() {
+    this.flushSliderSave();
+    const { app, manifest } = this.plugin;
+    try {
+      const name = `${manifest.id}-settings-${localDay(new Date())}.json`;
+      const path = await saveTextFile(app, name, exportText(this.plugin));
+      if (path !== null) this.notify(`settings exported to ${path}`);
+    } catch (error) {
+      this.notify(`the settings could not be exported (${error.message}).`);
+    }
+  }
+
+  /* Ask for the file to import. The field is made in the window the button
+     is in: a browser opens the file dialog only for a window that was just
+     clicked (MDN, user activation). */
+  chooseImport(doc) {
+    const inputEl = doc.createElement("input");
+    inputEl.type = "file";
+    inputEl.accept = ".json";
+    inputEl.addEventListener("change", () => this.importFile(inputEl.files[0]));
+    inputEl.click();
+  }
+
+  async importFile(file) {
+    let text;
+    try {
+      text = await file.text();
+    } catch (error) {
+      this.notify(`the file could not be read (${error.message}).`);
       return;
     }
-    this.addTabBar();
-    for (const item of GROUPS[this.activeGroup].items) this.addItem(item);
-  }
-
-  // Matching items of every group, each group under its own heading
-  drawSearchResults(query) {
-    let found = 0;
-    for (const group of GROUPS) {
-      const items = group.items.filter((item) => itemMatches(group, item, query));
-      if (items.length === 0) continue;
-      found += items.length;
-      new Setting(this.itemsEl).setName(group.name).setHeading();
-      for (const item of items) this.addItem(item);
+    const { refusal, settings, unknownCount } = readExport(text, this.plugin.manifest);
+    if (refusal !== undefined) {
+      this.notify(`nothing was imported. ${refusal}`);
+      return;
     }
-    if (found === 0) this.itemsEl.createEl("p", { text: `No setting matches "${this.query.trim()}".` });
+    const lines = [`From ${file.name}. The current settings are backed up first; Restore an earlier version brings them back.`];
+    if (unknownCount > 0) {
+      const counted = unknownCount === 1 ? "1 setting in the file is" : `${unknownCount} settings in the file are`;
+      lines.push(`${counted} not known to this version and left out.`);
+    }
+    const changes = settingChanges(this.plugin, this.plugin.settings, settings);
+    if (changes.length === 0) {
+      this.notify(["the file has the settings you already have, so nothing changes.", ...lines.slice(1)].join(" "));
+      return;
+    }
+    new ConfirmWindow(this.app, {
+      title: `Import ${this.plugin.manifest.name} settings?`,
+      lines,
+      changes,
+      confirmText: "Import",
+      onConfirm: () => this.replaceAll(settings, "import", "settings imported."),
+    }).open();
   }
 
-  addItem(item) {
-    this.addMainRow(item);
-    // Sub-settings only while the toggle is on, indented under it
-    if (!this.plugin.settings[item.key]) return;
-    for (const dropdown of item.dropdowns || []) this.addDropdownRow(dropdown);
-    for (const textField of item.texts || []) this.addTextRow(textField);
-    for (const slider of item.sliders || []) this.addSliderRow(slider);
+  async chooseBackup() {
+    this.flushSliderSave();
+    try {
+      const backups = await this.plugin.backups.list();
+      const restore = (settings) => this.replaceAll(settings, "restore", "earlier settings restored.");
+      new RestoreWindow(this.plugin, backups, restore).open();
+    } catch (error) {
+      this.notify(`the earlier versions could not be read (${error.message}).`);
+    }
   }
 
-  /* Every key back to DEFAULTS. The settings object is changed in place, not
-     replaced, so any code that read plugin.settings earlier sees the new values. */
-  async resetAll() {
-    const settings = this.plugin.settings;
-    const noteState = settings[NOTE_STATE_KEY]; // per-note flags are not settings (NoteFlags): kept
-    for (const key of Object.keys(settings)) delete settings[key];
-    Object.assign(settings, DEFAULTS);
-    if (noteState) settings[NOTE_STATE_KEY] = noteState;
-    await this.plugin.save();
-    this.display();
-    new Notice(`${this.plugin.manifest.name}: all settings reset to their defaults.`);
+  askResetAll() {
+    const defaults = freshDefault(DEFAULTS);
+    const changes = settingChanges(this.plugin, this.plugin.settings, defaults);
+    if (changes.length === 0) {
+      this.notify("every setting is already on its default.");
+      return;
+    }
+    new ConfirmWindow(this.app, {
+      title: `Reset all ${this.plugin.manifest.name} settings?`,
+      lines: [RESET_ALL_TEXT],
+      changes,
+      confirmText: "Reset all",
+      isWarning: true,
+      onConfirm: () => this.replaceAll(defaults, "reset", "all settings reset to their defaults."),
+    }).open();
   }
 
-  /* One button per group, in one row, in GROUPS order (2026-12-02);
-     the open one is highlighted, a click opens another. A narrow
-     window wraps the buttons instead of overflowing. */
-  addTabBar() {
-    const bar = this.bodyEl.createDiv();
-    bar.style.display = "flex";
-    bar.style.flexWrap = "wrap";
-    bar.style.alignItems = "center";
-    bar.style.gap = TAB_GAP;
-    bar.style.marginBottom = TAB_BAR_MARGIN;
-    GROUPS.forEach((group, index) => {
-      const button = bar.createEl("button", { text: group.name });
-      if (index === this.activeGroup) button.addClass(ACTIVE_TAB_CLASS);
-      button.addEventListener("click", () => {
-        this.activeGroup = index;
-        this.display();
-      });
-    });
+  // Put other settings in place of all of them, after a backup (Plugin.replaceSettings), and say so
+  async replaceAll(settings, reason, doneText) {
+    this.flushSliderSave();
+    try {
+      await this.plugin.replaceSettings(settings, reason);
+      this.notify(doneText);
+    } catch (error) {
+      this.notify(error.message);
+    }
+    this.update();
+    this.refreshPreview();
   }
 
+  // Save a setting, then show or hide what depends on it (sub-settings, the example) and bring the example up to date
   async setAndSave(key, value) {
     this.plugin.settings[key] = value;
+    this.refreshResetArrows();
     await this.plugin.save();
+    this.refreshDomState();
+    this.refreshPreview();
   }
 
-  // The item's own row: a dropdown, or else a toggle, with its explanation (describeRow)
-  addMainRow(item) {
-    const row = new Setting(this.itemsEl).setName(item.name);
+  /* The item's own row: a dropdown, or else a toggle, with its explanation
+     (describeRow) and, when it has settings under it, the reset arrow of
+     its whole box. Returns the arrow's cleanup. */
+  drawItem(row, item) {
     this.describeRow(row, item.short, [...(item.desc || []), ...this.requirementLines(item)]);
     if (item.type === "dropdown") {
       row.addDropdown((dropdown) =>
@@ -535,21 +1389,20 @@ class TweaksSettingTab extends PluginSettingTab {
       );
     } else {
       row.addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings[item.key]).onChange(async (value) => {
-          await this.setAndSave(item.key, value);
-          if (subSettings(item).length > 0) this.display(); // show or hide its sub-settings
-        })
+        toggle.setValue(this.plugin.settings[item.key]).onChange((value) => this.setAndSave(item.key, value))
       );
     }
+    const removeArrow = subSettings(item).length > 0 ? this.addBoxArrow(row, item) : undefined;
     this.markRequirements(row, item);
+    return removeArrow;
   }
 
   /* The requirements of a tweak (see `requires` above GROUPS) as tooltip
      lines, after its explanation (2026-12-02: moved from the title
      into the info button): a "Requires:" block and an "Optional:" block
      ("docx with X", for a `part`), each line ending in a check or an x,
-     which StyledTooltips colours green or red. Checked each time the tab
-     is drawn, so reopening the tab is enough. */
+     which StyledTooltips colours green or red. Checked each time the page
+     is drawn, so reopening it is enough. */
   requirementLines(item) {
     if (!item.requires) return [];
     const mark = (requirement) => (requirement.isMet(this.app) ? MET_MARK : MISSING_MARK);
@@ -572,56 +1425,37 @@ class TweaksSettingTab extends PluginSettingTab {
   /* A missing requirement that is not a `part` dims the row and locks its
      toggle (2026-12-01); the saved value is kept, so the tweak works
      again once the requirement is back. Obsidian's CSS gives a disabled
-     setting row no look of its own, hence the opacity. */
+     setting row no look of its own, hence the opacity. Both are set either
+     way, since a redraw reuses the row. */
   markRequirements(row, item) {
     const missing = (item.requires || []).some((requirement) => !requirement.part && !requirement.isMet(this.app));
-    if (!missing) return;
-    row.settingEl.style.opacity = MISSING_PLUGIN_OPACITY;
-    row.setDisabled(true); // Setting.setDisabled also disables the toggle or dropdown
-  }
-
-  /* A sub-setting row (dropdown, text field, slider) under its toggle.
-     2026-12-01: the indent alone did not show they belong to the
-     toggle, because the theme draws each row as its own card. So the whole
-     card moves right (margin, not padding) and gets an accent bar on its
-     left edge. */
-  markSubRow(row) {
-    row.settingEl.style.marginInlineStart = SUB_SETTING_INDENT;
-    row.settingEl.style.borderInlineStart = SUB_SETTING_BAR;
+    row.settingEl.style.opacity = missing ? MISSING_PLUGIN_OPACITY : "";
+    row.setDisabled(missing); // Setting.setDisabled also disables the toggle or dropdown
   }
 
   /* A row's explanation (2026-12-02: a clean page): one line, the
-     summary (short) or else the explanation's first line, cut with "..."
-     if the window is narrow; and an info button whose tooltip, after
+     summary (short) or else the explanation's first line; and, when there
+     is more to say, an info button whose tooltip, after
      INFO_TOOLTIP_DELAY_MS, holds the full explanation (setTooltip's delay
      option, 1.15.1 app.js), laid out by StyledTooltips in Obsidian's wide
-     tooltip (mod-wide, 1.15.1 app.css). While searching, the full text
-     shows in the row instead, since the match may be in it. Added before
-     the row's control, so the button sits left of it. desc: the item's
-     explanation, an array of lines (see GROUPS). */
+     tooltip (mod-wide, 1.15.1 app.css). Added before the row's control, so
+     the button sits left of it. desc: the item's explanation, an array of
+     lines (see GROUPS). */
   describeRow(row, short, desc) {
     const full = descText(desc);
     if (!full) return;
-    if (this.query.trim()) {
-      row.setDesc(full);
-      row.descEl.style.whiteSpace = "pre-line"; // keep its line breaks
-      return;
-    }
-    const oneLine = short ?? full.split("\n")[0];
+    const oneLine = shortText(short, desc);
     row.setDesc(oneLine);
-    // Nothing more to say (2026-12-02): no info button, and the line may wrap, since nothing else shows the rest
     if (full === oneLine) return;
-    const descStyle = row.descEl.style;
-    descStyle.whiteSpace = "nowrap";
-    descStyle.overflow = "hidden";
-    descStyle.textOverflow = "ellipsis";
-    row.infoEl.style.minWidth = "0"; // lets the text column shrink below its one-line width, so the "..." shows
-    row.addExtraButton((button) =>
+    row.addExtraButton((button) => {
       button.setIcon(INFO_ICON).setTooltip(full, {
         delay: INFO_TOOLTIP_DELAY_MS,
         classes: [STYLED_TOOLTIP_CLASS, WIDE_TOOLTIP_CLASS],
-      })
-    );
+      });
+      // The tooltip shows in the window Settings is in, known only once the row is there
+      const { extraSettingsEl } = button;
+      extraSettingsEl.addEventListener("mouseover", () => this.plugin.styledTooltips.watch(extraSettingsEl.doc));
+    });
   }
 
   /* A slider's or dropdown's row: "Default: ..." on its line and, when the
@@ -636,23 +1470,102 @@ class TweaksSettingTab extends PluginSettingTab {
     }
   }
 
-  addTextRow(textField) {
-    const row = new Setting(this.itemsEl).setName(textField.name);
-    this.markSubRow(row);
-    this.describeRow(row, textField.short, textField.desc);
-    row.addText((text) => {
-      text
-        .setValue(this.plugin.settings[textField.key])
-        .onChange((value) => this.setAndSave(textField.key, value));
-      text.inputEl.style.width = TEXT_INPUT_WIDTH;
+  // A color: a swatch that opens the window with its live preview
+  drawColor(row, sub) {
+    const { name, title, defaultColor, presets, hasStrength, drawPreview } = sub;
+    this.describeRow(row, sub.short, sub.desc);
+    addColorButton(row, this.app, {
+      title: title ?? name,
+      value: savedColor(this.plugin.settings, sub),
+      defaultColor,
+      presets,
+      hasStrength,
+      drawPreview: (boxEl) => drawPreview(boxEl, this.plugin),
+      onSave: (value) => this.setAndSave(sub.key, settingWithColor(this.plugin.settings, sub, value)),
     });
-    this.addResetButton(row, textField);
+  }
+
+  // The row that adds an entry to a list: a text field with choices, and why a text is refused
+  drawListAdd(row, list) {
+    this.describeRow(row, list.short, list.desc);
+    row.addText((text) => {
+      const { inputEl } = text;
+      inputEl.style.width = LIST_INPUT_WIDTH;
+      text.setPlaceholder(list.placeholder).onChange(() => row.setErrorMessage(null));
+      const isNew = (choice) => listRefusal(list, this.plugin.settings[list.key], choice) === null;
+      new ListSuggest(
+        this.app,
+        inputEl,
+        () => list.choices(this.plugin).filter(isNew),
+        () => this.addTyped(row, list, inputEl)
+      );
+      inputEl.addEventListener("keydown", (event) => {
+        // An Enter that chose one of the suggestions is already handled
+        if (event.key === "Enter" && !event.isComposing && !event.defaultPrevented) this.addTyped(row, list, inputEl);
+      });
+      this.listInputs.set(list.key, inputEl);
+    });
+    row.addButton((button) => button.setButtonText("Add").onClick(() => this.addTyped(row, list, this.listInputs.get(list.key))));
+  }
+
+  // Add what is typed in a list's field, or say on the row why not
+  addTyped(row, list, inputEl) {
+    const entries = this.plugin.settings[list.key];
+    const text = list.clean(inputEl.value, this.plugin);
+    const refusal = listRefusal(list, entries, text);
+    row.setErrorMessage(refusal);
+    if (refusal !== null) return;
+    if (list.add) {
+      list.add(text, this.plugin);
+      return;
+    }
+    this.saveList(list, [...entries, text]);
+    this.listInputs.get(list.key)?.focus(); // the rows are new; the next entry can be typed at once
+  }
+
+  // The entries of a list, in a box where Obsidian lets them be dragged and deleted (itemBoxes)
+  listBox(item, list) {
+    const entries = this.plugin.settings[list.key];
+    const timesSeen = new Map(); // text -> how often so far: old settings can hold the same entry twice
+    const entryRow = (entry, index) => {
+      const text = listTextOf(list, entry);
+      const nth = timesSeen.get(text) ?? 0;
+      timesSeen.set(text, nth + 1);
+      const replace = (changed) => this.saveList(list, listReplaced(entries, index, changed));
+      return {
+        id: `${list.key}:${nth}:${text}`, // not its index: a dragged row stays the same row in its new place
+        name: text,
+        desc: list.describe?.(entry, this.plugin),
+        searchable: false, // the settings search is for settings, not for what is in them
+        render: (row) => {
+          list.drawEntry?.(row, entry, replace, this.plugin);
+        },
+      };
+    };
+    return {
+      type: "list",
+      id: list.key,
+      visible: () => Boolean(this.plugin.settings[item.key]),
+      emptyState: list.emptyText,
+      items: entries.map(entryRow),
+      onDelete: (index) => this.saveList(list, listWithout(entries, index)),
+      onReorder: (from, to) => this.saveList(list, listMoved(entries, from, to)),
+    };
+  }
+
+  /* Save a list and draw its rows again. Drawn first: Obsidian puts the
+     focus on the moved row right after onReorder. The example comes after
+     the save, which brings the plugin's CSS up to date. */
+  async saveList(list, entries) {
+    this.plugin.settings[list.key] = entries;
+    const saved = this.plugin.save();
+    this.update();
+    await saved;
+    this.refreshPreview();
   }
 
   // A choice between a few options, under its toggle (e.g. the PDF viewport marker's style)
-  addDropdownRow(dropdown) {
-    const row = new Setting(this.itemsEl).setName(dropdown.name);
-    this.markSubRow(row);
+  drawDropdown(row, dropdown) {
     this.describeSubRow(row, dropdown, dropdown.options[dropdown.default]);
     row.addDropdown((control) =>
       control
@@ -660,29 +1573,25 @@ class TweaksSettingTab extends PluginSettingTab {
         .setValue(this.plugin.settings[dropdown.key])
         .onChange((value) => this.setAndSave(dropdown.key, value))
     );
-    this.addResetButton(row, dropdown);
   }
 
-  addSliderRow(slider) {
-    // The row's name shows the current value, so it is rebuilt on every change
-    const label = () => `${slider.name}: ${this.plugin.settings[slider.key]} ${slider.unit}`;
-    const row = new Setting(this.itemsEl).setName(label());
-    this.markSubRow(row);
-    this.describeSubRow(row, slider, `${slider.default} ${slider.unit}`);
+  // Obsidian prints the value beside the slider (setDisplayFormat, public API since 1.13.0)
+  drawSlider(row, slider) {
+    this.describeSubRow(row, slider, sliderText(slider, slider.default));
     row.addSlider((control) =>
       control
         .setLimits(slider.min, slider.max, slider.step)
         .setValue(this.plugin.settings[slider.key])
+        .setDisplayFormat((value) => sliderText(slider, value))
         .setInstant(true)
-        .setDynamicTooltip()
         .onChange((value) => {
           this.plugin.settings[slider.key] = value;
-          row.setName(label());
           this.plugin.applyCss(); // the look follows the slider at once
+          this.refreshPreview();
+          this.refreshResetArrows();
           this.saveSliderSoon();
         })
     );
-    this.addResetButton(row, slider);
   }
 
   /* setInstant(true) fires onChange on every step of a drag. Writing
@@ -701,24 +1610,1093 @@ class TweaksSettingTab extends PluginSettingTab {
     this.plugin.save();
   }
 
-  // A button that puts a slider, a text field or a dropdown back to its default
-  addResetButton(row, subSetting) {
-    row.addExtraButton((button) =>
-      button
-        .setIcon(RESET_ICON)
-        .setTooltip("Reset to default")
-        .onClick(async () => {
-          await this.setAndSave(subSetting.key, subSetting.default);
-          this.display();
-        })
-    );
+  // Whether an entry (settingEntries) is off its default now, as a function; the default is read once
+  isEntryChanged({ read }) {
+    const standard = read(DEFAULTS);
+    return () => !isSameValue(read(this.plugin.settings), standard);
+  }
+
+  /* A reset arrow, there only while isChanged() (2026-12-30). It is
+     the first of the row's controls and hidden with `visibility`, which
+     keeps its place, so nothing moves as it comes and goes; hidden like
+     that, it takes no focus and no screen reader reads it. label: its
+     tooltip, which names the setting. Returns the cleanup for the row's
+     `render`. */
+  addResetArrow(row, label, isChanged, reset) {
+    let followSettings;
+    row.addExtraButton((button) => {
+      const { extraSettingsEl } = button.setIcon(RESET_ICON).setTooltip(label).onClick(reset);
+      row.controlEl.prepend(extraSettingsEl);
+      followSettings = () => {
+        extraSettingsEl.style.visibility = isChanged() ? "" : "hidden";
+      };
+    });
+    followSettings();
+    this.resetArrows.add(followSettings);
+    return () => this.resetArrows.delete(followSettings);
+  }
+
+  // A setting on the open page changed: the arrows follow
+  refreshResetArrows() {
+    for (const followSettings of this.resetArrows) followSettings();
+  }
+
+  // The arrow of a tweak with settings under it: it puts back everything in its box
+  addBoxArrow(row, item) {
+    const checks = itemEntries(item).map((entry) => this.isEntryChanged(entry));
+    const isChanged = () => checks.some((isEntryOff) => isEntryOff());
+    return this.addResetArrow(row, `Reset ${item.name} and its settings to their defaults`, isChanged, () => this.resetBox(item));
+  }
+
+  // Asked first when a list or several settings would go
+  resetBox(item) {
+    const { settings } = this.plugin;
+    const changes = itemEntries(item)
+      .map((entry) => changeOf(entry, settings, DEFAULTS))
+      .filter((change) => change !== null);
+    const resetAll = () => this.resetSettings([{ key: item.key, default: DEFAULTS[item.key] }, ...subSettings(item)]);
+    const hasList = (item.lists ?? []).length > 0;
+    if (!hasList && changes.length <= 1) {
+      resetAll();
+      return;
+    }
+    new ConfirmWindow(this.app, {
+      title: `Reset ${item.name}?`,
+      lines: ["These settings go back to their defaults."],
+      changes,
+      confirmText: "Reset",
+      isWarning: true,
+      onConfirm: resetAll,
+    }).open();
+  }
+
+  // Put settings back to their defaults; each is { key, part, default }, as under a toggle in GROUPS
+  async resetSettings(subs) {
+    const { settings } = this.plugin;
+    for (const sub of subs) {
+      settings[sub.key] = sub.part === undefined ? freshDefault(sub.default) : settingWithColor(settings, sub, null);
+    }
+    await this.plugin.save();
+    this.update();
+    this.refreshPreview();
   }
 }
 // ---- end shared: settings-tab ----
 
+// ---- shared: settings-values ----
+/* The settings as values to check, compare and name (2026-12-30): for
+   the reset arrows, and for the windows that say what a reset, an import or
+   a restore will change.
+   Defined outside this block: settingsFrom(raw), which makes valid settings
+   of anything read from data.json, an export or a backup; and
+   OTHER_SETTINGS, the settings that are not in GROUPS: key -> its entries
+   (settingEntries), {} when there are none. */
+const DISABLED_COMMANDS_KEY = "disabledCommands"; // the ids of the commands turned off (PluginCommands)
+const CHANGE_LIST_MAX = 5; // entries of a list named in a change; the others are counted
+const CHANGE_TEXT_MAX = 120; // characters of a value in a change
+
+const isPlainObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+
+// Equal by content. A key that holds undefined counts as missing, as it is in data.json.
+function isSameValue(first, second) {
+  if (first === second) return true;
+  if (Array.isArray(first) && Array.isArray(second)) {
+    return first.length === second.length && first.every((entry, index) => isSameValue(entry, second[index]));
+  }
+  if (!isPlainObject(first) || !isPlainObject(second)) return false;
+  const keys = new Set([...Object.keys(first), ...Object.keys(second)]);
+  return [...keys].every((key) => isSameValue(first[key], second[key]));
+}
+
+// A copy of the settings as data.json would hold them, without the per-note flags, which name the owner's notes
+function settingsCopy(settings) {
+  const { [NOTE_STATE_KEY]: _, ...copied } = settings;
+  return JSON.parse(JSON.stringify(copied));
+}
+
+/* A saved number as its slider could give it: out of range, the nearest
+   limit; a fraction is rounded where the slider has only whole numbers */
+function sliderValue({ min, max, step }, saved) {
+  const inRange = Math.min(max, Math.max(min, saved));
+  return Number.isInteger(min) && Number.isInteger(step) ? Math.round(inRange) : inRange;
+}
+
+/* A copy of raw saved data in which every setting of GROUPS has a value of
+   the right type; one of the wrong type is left out, so its default takes
+   its place. A slider's number is brought into its range (sliderValue). List
+   entries and colors are checked by each plugin or where they are used. */
+function withRightTypes(raw) {
+  const data = isPlainObject(raw) ? structuredClone(raw) : {};
+  const keepIf = (key, isRight) => {
+    if (!isRight(data[key])) delete data[key];
+  };
+  const isOptionOf = (options) => (value) => Object.keys(options).includes(value);
+  for (const item of ITEMS) {
+    keepIf(item.key, item.type === "dropdown" ? isOptionOf(item.options) : (value) => typeof value === "boolean");
+    for (const { key, options } of item.dropdowns ?? []) keepIf(key, isOptionOf(options));
+    for (const slider of item.sliders ?? []) {
+      keepIf(slider.key, Number.isFinite);
+      if (slider.key in data) data[slider.key] = sliderValue(slider, data[slider.key]);
+    }
+    for (const { key } of item.lists ?? []) keepIf(key, Array.isArray);
+    for (const { key, part } of item.colors ?? []) {
+      keepIf(key, (value) => isPlainObject(value) || (part === undefined && typeof value === "string"));
+    }
+  }
+  keepIf(DISABLED_COMMANDS_KEY, Array.isArray);
+  if (DISABLED_COMMANDS_KEY in data) {
+    const ids = data[DISABLED_COMMANDS_KEY].filter((id) => typeof id === "string");
+    data[DISABLED_COMMANDS_KEY] = [...new Set(ids)];
+  }
+  return data;
+}
+
+const isKnownSetting = (key) => Object.hasOwn(DEFAULTS, key) || Object.hasOwn(OTHER_SETTINGS, key);
+
+/* An entry stands for one setting in a comparison:
+   - name: what the user knows it by;
+   - read(settings): its value, made so that two values that mean the same
+     are equal: a color on its default and one never chosen, for example;
+   - textOf(value): the value in words; for an array, one entry of it. */
+
+const switchText = (isOn) => (isOn ? "On" : "Off");
+
+// A color's two modes and strength in words; null: there is none, the theme's own shows
+function colorText(parts, presets = {}) {
+  if (parts === null) return "the theme's own color";
+  const nameOf = (color) => (Object.hasOwn(presets, color) ? presets[color].name : color);
+  const { light, dark, strength } = parts;
+  const colors = light === dark ? nameOf(light) : `${nameOf(light)} (light mode), ${nameOf(dark)} (dark mode)`;
+  return strength === COLOR_FULL_STRENGTH ? colors : `${colors}, strength ${strength}%`;
+}
+
+function colorEntry(sub) {
+  const { name, defaultColor, presets } = sub;
+  return {
+    name,
+    read: (settings) => {
+      const parts = colorParts(savedColor(settings, sub), presets) ?? colorParts(defaultColor, presets);
+      return parts && { light: parts.light, dark: parts.dark, strength: parts.strength };
+    },
+    textOf: (parts) => colorText(parts, presets),
+  };
+}
+
+// The entry of a setting under a toggle (see GROUPS)
+function subEntry(sub) {
+  const read = (settings) => settings[sub.key];
+  if ("options" in sub) return { name: sub.name, read, textOf: (value) => sub.options[value] };
+  if ("min" in sub) return { name: sub.name, read, textOf: (value) => sliderText(sub, value) };
+  if ("clean" in sub) return { name: sub.name, read, textOf: sub.fullText ?? ((entry) => listTextOf(sub, entry)) };
+  return colorEntry(sub);
+}
+
+// The entries of an item: its own toggle or dropdown, then the settings under it
+function itemEntries(item) {
+  const textOf = item.type === "dropdown" ? (value) => item.options[value] : switchText;
+  const own = { name: item.name, read: (settings) => settings[item.key], textOf };
+  const subs = subSettings(item).map((sub) => {
+    const entry = subEntry(sub);
+    return { ...entry, name: `${item.name}: ${entry.name}` };
+  });
+  return [own, ...subs];
+}
+
+function settingEntries(plugin) {
+  const commandsEntry = {
+    name: "Commands turned off",
+    read: (settings) => [...(settings[DISABLED_COMMANDS_KEY] ?? [])].sort(),
+    textOf: (id) => plugin.pluginCommands.nameOf(id),
+  };
+  return [...ITEMS.flatMap(itemEntries), ...Object.values(OTHER_SETTINGS).flat(), commandsEntry];
+}
+
+const shortened = (text) => (text.length > CHANGE_TEXT_MAX ? `${text.slice(0, CHANGE_TEXT_MAX)}...` : text);
+
+/* A list in words, as it is on one side of a change: its entries the other
+   side does not have, then how many are on both. When only the order
+   differs, the entries as they stand. */
+function changedListText(entries, otherEntries, textOf) {
+  if (entries.length === 0) return "none";
+  const isInBoth = (entry) => otherEntries.some((other) => isSameValue(other, entry));
+  const own = entries.filter((entry) => !isInBoth(entry));
+  const isReordered = own.length === 0 && entries.length === otherEntries.length;
+  const named = isReordered ? entries : own;
+  const texts = named.slice(0, CHANGE_LIST_MAX).map(textOf);
+  if (named.length > CHANGE_LIST_MAX) texts.push(`${named.length - CHANGE_LIST_MAX} more`);
+  if (named.length < entries.length) texts.push(`${entries.length - named.length} the same`);
+  return texts.join(", ");
+}
+
+function changeOf({ name, read, textOf }, from, to) {
+  const [before, after] = [read(from), read(to)];
+  if (isSameValue(before, after)) return null;
+  const isList = Array.isArray(before) && Array.isArray(after);
+  const textOfSide = (value, other) => shortened(isList ? changedListText(value, other, textOf) : textOf(value));
+  return { name, from: textOfSide(before, after), to: textOfSide(after, before) };
+}
+
+// What differs between two settings objects, in the order of the pages: [{ name, from, to }], all texts
+function settingChanges(plugin, from, to) {
+  const isUnknown = (key) => !isKnownSetting(key) && key !== NOTE_STATE_KEY;
+  // Left by another version: they have no name, so their key stands for it
+  const unknownKeys = [...new Set([...Object.keys(from), ...Object.keys(to)])].filter(isUnknown);
+  const unknownEntries = unknownKeys.map((key) => ({
+    name: key,
+    read: (settings) => settings[key],
+    textOf: (value) => JSON.stringify(value) ?? "not set",
+  }));
+  const entries = [...settingEntries(plugin), ...unknownEntries];
+  return entries.map((entry) => changeOf(entry, from, to)).filter((change) => change !== null);
+}
+// ---- end shared: settings-values ----
+
+// ---- shared: settings-backups ----
+/* Earlier versions of the settings (2026-12-30), in the file
+   settings-backups.json beside data.json:
+     { format: 1, backups: [{ savedAt, reason, version, settings }] }
+   newest first, at most BACKUPS_MAX. savedAt: ISO 8601, UTC; reason: a key
+   of BACKUP_REASONS; version: the plugin's. They never hold the per-note
+   flags (settingsCopy). Obsidian Sync does not copy the file (it is not one
+   of the four of isPluginFile, see the header), so each device has its own. */
+const BACKUPS_FILE = "settings-backups.json";
+const BACKUPS_FORMAT = 1;
+const BACKUPS_MAX = 10;
+const BACKUP_REASONS = {
+  daily: "Before the first change of that day",
+  reset: "Before a reset of all settings",
+  import: "Before an import",
+  restore: "Before an earlier version was restored",
+};
+const EXPORT_FORMAT = 1;
+
+// A date as YYYY-MM-DD, by the clock of this device
+function localDay(date) {
+  const parts = [date.getFullYear(), date.getMonth() + 1, date.getDate()];
+  return parts.map((part) => String(part).padStart(2, "0")).join("-");
+}
+
+// The backups in the file's text; null when it is damaged or in a format this version does not know
+function parseBackups(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    return null;
+  }
+  const isBackup = (backup) =>
+    isPlainObject(backup) &&
+    isPlainObject(backup.settings) &&
+    Object.hasOwn(BACKUP_REASONS, backup.reason) &&
+    !Number.isNaN(Date.parse(backup.savedAt));
+  const isKnown = isPlainObject(data) && data.format === BACKUPS_FORMAT && Array.isArray(data.backups);
+  return isKnown && data.backups.every(isBackup) ? data.backups : null;
+}
+
+class SettingsBackups {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.path = `${plugin.manifest.dir}/${BACKUPS_FILE}`;
+    this.queue = Promise.resolve(); // the last job on the file; the next one waits for it
+    this.lastSaved = settingsCopy(plugin.settings); // as in data.json, to know what a save changes
+    this.daily = null; // { day, settings, isDone }: today's daily backup
+  }
+
+  // Run a job on the file after those already asked for, so two never read and write it at the same time
+  inTurn(job) {
+    const result = this.queue.then(job);
+    this.queue = result.catch(() => {}); // whoever asked for the job handles its error
+    return result;
+  }
+
+  list() {
+    return this.inTurn(async () => (await this.read()).backups);
+  }
+
+  /* Back up settings, the current ones unless given. Resolves once they are
+     in the file and verified; rejects when that failed. */
+  add(reason, settings = this.plugin.settings) {
+    const backup = {
+      savedAt: new Date().toISOString(),
+      reason,
+      version: this.plugin.manifest.version,
+      settings: settingsCopy(settings),
+    };
+    return this.inTurn(() => this.put(backup));
+  }
+
+  async put(backup) {
+    const { backups, text } = await this.read();
+    if (backups.length > 0 && isSameValue(backups[0].settings, backup.settings)) return;
+    const dayOf = ({ savedAt }) => localDay(new Date(savedAt));
+    const isSameDaily = (other) => other.reason === "daily" && dayOf(other) === dayOf(backup);
+    if (backup.reason === "daily" && backups.some(isSameDaily)) return;
+    await this.write([backup, ...backups].slice(0, BACKUPS_MAX), text);
+  }
+
+  // The backups, and the file's text (null: there is no file). A file that cannot be used is set aside first.
+  async read() {
+    let text;
+    try {
+      text = await this.plugin.app.vault.adapter.read(this.path);
+    } catch (error) {
+      // Only a missing file is an empty list: taking an unreadable one for it would overwrite its backups
+      if (error.code === "ENOENT") return { backups: [], text: null };
+      throw error;
+    }
+    const backups = parseBackups(text);
+    if (backups !== null) return { backups, text };
+    await this.setAside();
+    return { backups: [], text: null };
+  }
+
+  async setAside() {
+    const { adapter } = this.plugin.app.vault;
+    const pathOf = (number) => this.path.replace(/\.json$/, `.damaged-${number}.json`);
+    let number = 1;
+    while (await adapter.exists(pathOf(number))) number += 1;
+    await adapter.rename(this.path, pathOf(number));
+    new Notice(
+      `${this.plugin.manifest.name}: the file with the backups of the settings could not be read. It is kept as ${pathOf(number)}, and a new one is started.`
+    );
+  }
+
+  // Write the file and read it back; when it does not hold what was written, its old text (oldText) goes back
+  async write(backups, oldText) {
+    const { adapter } = this.plugin.app.vault;
+    const data = { format: BACKUPS_FORMAT, backups };
+    try {
+      await adapter.write(this.path, JSON.stringify(data, null, 2));
+      const readBack = JSON.parse(await adapter.read(this.path));
+      if (!isSameValue(readBack, data)) throw new Error("the file does not hold what was written");
+    } catch (error) {
+      await this.putBack(oldText);
+      throw error;
+    }
+  }
+
+  async putBack(oldText) {
+    const { adapter } = this.plugin.app.vault;
+    try {
+      if (oldText !== null) await adapter.write(this.path, oldText);
+      else if (await adapter.exists(this.path)) await adapter.remove(this.path);
+    } catch (error) {
+      console.error(`${this.plugin.manifest.name}: could not put the old backups back`, error);
+    }
+  }
+
+  /* Called before every save. The first one of a day that changes a setting
+     backs up the settings as they were before it. "The first" is remembered
+     only while the plugin runs. When the backup fails, the next change of
+     that day tries again, still with those settings. */
+  followSave(settings) {
+    const before = this.lastSaved;
+    this.lastSaved = settingsCopy(settings);
+    if (isSameValue(before, this.lastSaved)) return;
+    const day = localDay(new Date());
+    if (this.daily?.day !== day) this.daily = { day, settings: before, isDone: false };
+    const { daily } = this;
+    if (daily.isDone) return;
+    daily.isDone = true;
+    this.add("daily", daily.settings).catch((error) => {
+      daily.isDone = false;
+      console.error(`${this.plugin.manifest.name}: could not save the daily backup of the settings`, error);
+    });
+  }
+}
+
+// The text of an export file
+function exportText({ manifest, settings }) {
+  const data = {
+    format: EXPORT_FORMAT,
+    plugin: manifest.id,
+    version: manifest.version,
+    exportedAt: new Date().toISOString(),
+    settings: settingsCopy(settings),
+  };
+  return `${JSON.stringify(data, null, 2)}\n`;
+}
+
+/* Read an export file for the plugin with this manifest: { settings,
+   unknownCount }, valid settings and how many in the file this version does
+   not know (left out); or { refusal }, why the file cannot be used. */
+function readExport(text, { id, name }) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    return { refusal: "This file is not JSON, so it holds no settings." };
+  }
+  if (!isPlainObject(data) || typeof data.plugin !== "string" || !Number.isInteger(data.format)) {
+    return { refusal: "This file is not an export of a plugin's settings." };
+  }
+  if (data.plugin !== id) return { refusal: `This file has the settings of ${data.plugin}, not of ${name}.` };
+  if (data.format > EXPORT_FORMAT) return { refusal: `This file was made by a newer version of ${name}. Update the plugin first.` };
+  const raw = isPlainObject(data.settings) ? data.settings : {};
+  const settings = settingsCopy(settingsFrom(raw));
+  // After settingsFrom, which gives a setting saved under an older name its new one
+  const unknownKeys = Object.keys(settings).filter((key) => !isKnownSetting(key));
+  const usedKeys = Object.keys(raw).filter((key) => key !== NOTE_STATE_KEY && !unknownKeys.includes(key));
+  if (usedKeys.length === 0) return { refusal: "This file has no settings in it." };
+  for (const key of unknownKeys) delete settings[key];
+  return { settings, unknownCount: unknownKeys.length };
+}
+
+/* Save a text where the user chooses, in the system's dialog (the one
+   Obsidian opens for its PDF export: electron.remote, internal, 1.16.2
+   app.js). A phone has none: there the file goes into the vault's top
+   folder, under a free name. Returns the path, or null after a Cancel. */
+async function saveTextFile(app, name, text) {
+  const dialog = window.electron?.remote?.dialog;
+  if (dialog?.showSaveDialog) {
+    const { canceled, filePath } = await dialog.showSaveDialog({
+      defaultPath: name,
+      filters: [{ name: "JSON files", extensions: ["json"] }],
+      properties: ["showOverwriteConfirmation"],
+    });
+    if (canceled || !filePath) return null;
+    await require("fs").promises.writeFile(filePath, text, "utf8");
+    return filePath;
+  }
+  const { adapter } = app.vault;
+  let path = name;
+  for (let number = 1; await adapter.exists(path); number += 1) path = name.replace(/\.json$/, ` ${number}.json`);
+  await adapter.write(path, text);
+  return path;
+}
+// ---- end shared: settings-backups ----
+
+// ---- shared: plugin-commands ----
+/* The plugin's commands, each of which can be turned off (2026-12-30). A command turned off is taken out of Obsidian, so it is not
+   in the palette and its shortcut does nothing. Turned on, it is added under
+   the same id, which is how Obsidian's hotkeys file knows it, so a shortcut
+   set there works again; the plugin never touches that file. The commands
+   turned off are the setting disabledCommands. An id in it that no command
+   has stays there and does nothing. */
+class PluginCommands {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.commands = new Map(); // id -> { command, desc }, in the order they were added
+    this.idsInObsidian = new Set(); // the ones turned on
+  }
+
+  // Use it instead of Plugin.addCommand. command: as for that one; desc: one line about it, for the settings
+  add(desc, command) {
+    this.commands.set(command.id, { command, desc });
+    this.follow();
+  }
+
+  // Add and remove commands, so that Obsidian has those that are on
+  follow() {
+    const disabledIds = this.plugin.settings[DISABLED_COMMANDS_KEY];
+    for (const [id, { command }] of this.commands) {
+      const isOn = !disabledIds.includes(id);
+      if (isOn === this.idsInObsidian.has(id)) continue;
+      if (isOn) {
+        this.plugin.addCommand({ ...command }); // a copy: Obsidian writes the full id and name into it
+        this.idsInObsidian.add(id);
+      } else {
+        this.plugin.removeCommand(id);
+        this.idsInObsidian.delete(id);
+      }
+    }
+  }
+
+  nameOf(id) {
+    return this.commands.get(id)?.command.name ?? id;
+  }
+
+  /* The command's shortcut as Obsidian writes it (hotkeyManager is internal,
+     1.16.2 app.js): "" without one, null when it cannot be read */
+  shortcutOf(id) {
+    try {
+      return this.plugin.app.hotkeyManager.printHotkeyForCommand(`${this.plugin.manifest.id}:${id}`) ?? "";
+    } catch (error) {
+      return null;
+    }
+  }
+
+  // Obsidian's Hotkeys settings, showing only this command (openTabById and setQuery are internal, 1.16.2 app.js)
+  openHotkeys(id) {
+    const fullName = `${this.plugin.manifest.name}: ${this.nameOf(id)}`;
+    try {
+      this.plugin.app.setting.openTabById("hotkeys").setQuery(fullName);
+    } catch (error) {
+      new Notice(`Open Settings > Hotkeys and search for "${fullName}".`);
+    }
+  }
+}
+// ---- end shared: plugin-commands ----
+
+// ---- shared: settings-windows ----
+/* The question asked before settings are replaced (2026-12-01 for the
+   reset; 2026-12-30 with the list of changes). An Obsidian Modal, not
+   window.confirm(), so it looks like the rest of the app. options:
+   - title; lines: paragraphs above the list;
+   - changes: from settingChanges, listed as "old value → new value";
+   - confirmText, onConfirm: the button that does it; isWarning: it is red.
+   Cancel, Esc and a click outside close it with no change. */
+class ConfirmWindow extends Modal {
+  constructor(app, options) {
+    super(app);
+    this.options = options;
+  }
+
+  onOpen() {
+    const { title, lines, changes, confirmText, isWarning, onConfirm } = this.options;
+    this.titleEl.setText(title);
+    this.modalEl.addClass(SCROLLABLE_CONTENT_CLASS); // a long list scrolls, the buttons stay in view
+    for (const line of lines) this.contentEl.createEl("p", { text: line });
+    const group = new SettingGroup(this.contentEl).setHeading(changes.length === 1 ? "1 change" : `${changes.length} changes`);
+    for (const { name, from, to } of changes) {
+      group.addSetting((row) => {
+        row.setName(name).setDesc(`${from} → ${to}`);
+        row.descEl.style.overflowWrap = "anywhere"; // a path or an unknown value can be one long word
+      });
+    }
+    const buttonsEl = this.modalEl.createDiv({ cls: "modal-button-container" }); // Obsidian's modal button row
+    buttonsEl.createEl("button", { text: "Cancel" }).addEventListener("click", () => this.close());
+    const confirmEl = buttonsEl.createEl("button", { text: confirmText, cls: isWarning ? WARNING_BUTTON_CLASS : ACCENT_BUTTON_CLASS });
+    confirmEl.addEventListener("click", () => {
+      this.close();
+      onConfirm();
+    });
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+// The saved versions, newest first. onRestore(settings): one was chosen and its changes confirmed.
+class RestoreWindow extends Modal {
+  constructor(plugin, backups, onRestore) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.backups = backups;
+    this.onRestore = onRestore;
+  }
+
+  onOpen() {
+    this.titleEl.setText(`Restore earlier ${this.plugin.manifest.name} settings`);
+    this.modalEl.addClass(SCROLLABLE_CONTENT_CLASS);
+    if (this.backups.length === 0) {
+      this.contentEl.createEl("p", {
+        text: "There is no earlier version yet. One is saved before the first change of a day, and before every reset, import and restore.",
+      });
+      return;
+    }
+    const group = new SettingGroup(this.contentEl);
+    for (const backup of this.backups) group.addSetting((row) => this.drawBackup(row, backup));
+  }
+
+  drawBackup(row, { savedAt, reason, version, settings }) {
+    const restored = settingsCopy(settingsFrom(settings));
+    const changes = settingChanges(this.plugin, this.plugin.settings, restored);
+    const when = new Date(savedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    const difference =
+      changes.length === 0 ? "Same as now" : `${changes.length} ${changes.length === 1 ? "setting differs" : "settings differ"} from now`;
+    row.setName(when).setDesc(`${BACKUP_REASONS[reason]}. Version ${version}. ${difference}.`);
+    row.addButton((button) =>
+      button
+        .setButtonText("Restore")
+        .setTooltip(`Restore the settings of ${when}`)
+        .setDisabled(changes.length === 0)
+        .onClick(() => this.ask(when, changes, restored))
+    );
+  }
+
+  ask(when, changes, restored) {
+    new ConfirmWindow(this.app, {
+      title: `Restore the settings of ${when}?`,
+      lines: ["The current settings are backed up first, so you can come back to them the same way."],
+      changes,
+      confirmText: "Restore",
+      onConfirm: () => {
+        this.close();
+        this.onRestore(restored);
+      },
+    }).open();
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+// ---- end shared: settings-windows ----
+
+// ---- shared: preview-dialog ----
+/* The windows that pick a color (2026-12-30), laid out so the effect
+   of a choice shows before it is saved: on the left a "Live preview" in an
+   outlined box, on the right the settings, in boxes under short headings,
+   and the buttons at the bottom. The preview is always whole: in a low
+   window it gets smaller, and only the settings scroll (fitPreviewDialog).
+   In a narrow window or on a phone the columns do not fit side by
+   side and wrap, the preview first.
+
+   ColorWindow is the whole window for one color, addColorButton a button
+   that opens it, ColorSettings the rows inside it, for a window that asks
+   for more than a color. */
+const PREVIEW_DIALOG_WIDTH = "720px"; // Obsidian's --dialog-max-width still keeps it inside the window
+const PREVIEW_DIALOG_COLUMN_WIDTH = "260px"; // columns that would get narrower wrap
+const PREVIEW_ZOOM_STEP = 0.05; // the preview is tried smaller by this much until it fits
+const PREVIEW_ZOOM_MIN = 0.5; // smaller cannot be read: from here on the window scrolls
+const ACCENT_BUTTON_CLASS = "mod-cta"; // Obsidian's accent button (1.15.1 app.css)
+const LEFT_BUTTON_CLASS = "mod-secondary"; // at the other end of the button row (1.16.2 app.css)
+const SCROLLABLE_CONTENT_CLASS = "mod-scrollable-content"; // a tall preview scrolls, the buttons stay in view (1.16.2 app.css)
+const COLOR_START = "#d8cc96"; // where the color settings start when there is neither a value nor a default
+const COLOR_TEXT_WIDTH = "8em"; // the text field of a color: "#rrggbb" and a little more
+const CUSTOM_COLOR_ID = "custom..."; // the choice beside the presets; no CSS color or preset is called so
+const INVALID_COLOR_TEXT = "Not a CSS color. Examples: #d8cc96, teal, rgb(200, 120, 120)";
+
+// Lay out a modal; returns the two elements to fill: the preview and the settings (a SettingGroup per box)
+function layOutPreviewDialog(modal) {
+  modal.modalEl.addClass(SCROLLABLE_CONTENT_CLASS);
+  modal.modalEl.style.width = PREVIEW_DIALOG_WIDTH;
+  const columnsEl = modal.contentEl.createDiv();
+  Object.assign(columnsEl.style, { display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "var(--size-4-4)" });
+  const addColumn = () => {
+    const columnEl = columnsEl.createDiv();
+    Object.assign(columnEl.style, { flex: `1 1 ${PREVIEW_DIALOG_COLUMN_WIDTH}`, minWidth: "0" });
+    return columnEl;
+  };
+  const previewColumnEl = addColumn();
+  const previewBoxEl = new SettingGroup(previewColumnEl).setHeading("Live preview").listEl;
+  outlinePreviewBox(previewBoxEl);
+  const previewEl = previewBoxEl.createDiv();
+  previewEl.style.padding = "var(--size-4-4)";
+  const settingsEl = addColumn();
+  // In a microtask: by then the window is on the page and filled
+  Promise.resolve().then(() => fitPreviewDialog(modal, { columnsEl, previewColumnEl, previewEl, settingsEl }));
+  return { previewEl, settingsEl };
+}
+
+/* Keep the whole preview in view (2026-12-30): with the columns side
+   by side and more in them than the window has room for, the preview is
+   drawn smaller and the settings scroll in their own column. Follows the
+   size of the window, of the preview and of the settings until the window
+   closes. */
+function fitPreviewDialog({ containerEl, contentEl }, { columnsEl, previewColumnEl, previewEl, settingsEl }) {
+  if (!contentEl.isConnected) return; // closed at once
+  const fit = () => {
+    const { scrollTop } = settingsEl; // lost while the column is not limited
+    previewEl.style.zoom = "";
+    Object.assign(settingsEl.style, { maxHeight: "", overflowY: "", paddingInlineEnd: "" });
+    const isSideBySide = settingsEl.getBoundingClientRect().top < previewColumnEl.getBoundingClientRect().bottom;
+    const { paddingTop, paddingBottom } = contentEl.win.getComputedStyle(contentEl);
+    const room = Math.floor(contentEl.clientHeight - parseFloat(paddingTop) - parseFloat(paddingBottom));
+    if (!isSideBySide || columnsEl.offsetHeight <= room) return;
+    if (settingsEl.offsetHeight > room) {
+      Object.assign(settingsEl.style, { maxHeight: `${room}px`, overflowY: "auto", paddingInlineEnd: "var(--size-4-2)" });
+      settingsEl.scrollTop = scrollTop;
+    }
+    let zoom = 1;
+    while (previewColumnEl.offsetHeight > room && zoom > PREVIEW_ZOOM_MIN) {
+      zoom -= PREVIEW_ZOOM_STEP;
+      previewEl.style.zoom = String(zoom);
+    }
+  };
+  const observer = new contentEl.win.ResizeObserver(() => {
+    if (contentEl.isConnected) fit();
+    else observer.disconnect();
+  });
+  // containerEl covers the whole window, so it follows its size
+  for (const el of [containerEl, previewEl, settingsEl]) observer.observe(el);
+  fit(); // a covered window gets no call from the observer
+}
+
+/* Two elements to draw in, { light, dark }, each in a box that looks like
+   Obsidian in that mode, whichever it is in now. The theme sets its variables on <body> and .theme-light or
+   .theme-dark, and most of them are worked out on <body>, so a <div> with
+   the class would keep the other mode's text and background. Each box is
+   therefore a <body> element of its own, which every such rule matches;
+   document.body stays the page's. Its inline style has the user's accent
+   color and font size. */
+function addModeBoxes(previewEl) {
+  const pageBodyEl = previewEl.doc.body;
+  Object.assign(previewEl.style, { display: "grid", gap: "var(--size-4-2)" });
+  const addBox = (mode, name) => {
+    previewEl.createDiv({ cls: "setting-item-description", text: name });
+    const boxEl = previewEl.createEl("body");
+    boxEl.className = pageBodyEl.className;
+    boxEl.classList.remove("theme-light", "theme-dark");
+    boxEl.classList.add(`theme-${mode}`);
+    boxEl.style.cssText = pageBodyEl.style.cssText;
+    // What app.css gives the page's body as the root of the window
+    Object.assign(boxEl.style, {
+      position: "relative",
+      contain: "none",
+      width: "auto",
+      height: "auto",
+      minWidth: "0",
+      overflow: "hidden",
+      padding: "var(--size-4-3)",
+      border: "1px solid var(--background-modifier-border)",
+      borderRadius: "var(--radius-m)",
+    });
+    return boxEl.createDiv(); // a plain element to draw in, without what themes give <body>
+  };
+  return { light: addBox("light", "Light mode"), dark: addBox("dark", "Dark mode") };
+}
+
+/* The rows that choose a color value: the color, or one for light and one
+   for dark mode, and its strength. options:
+   - value: the saved color value; null or an invalid one: the default;
+   - defaultColor: the color value used without one; with it, a button on
+     the heading goes back to the default. Left out: there is no default;
+   - presets: id -> { name, css }, offered in a dropdown;
+   - hasStrength: false leaves the strength row out (a saved one is kept);
+   - modeBoxes: from addModeBoxes, where each mode's colors are read;
+   - onChange(css): called with the CSS color after every change.
+   css and value give the choice at any time; value is null on the default. */
+class ColorSettings {
+  constructor(parentEl, { value, defaultColor, presets = {}, hasStrength = true, modeBoxes, onChange }) {
+    this.presets = presets;
+    this.modeBoxes = modeBoxes;
+    this.onChange = onChange;
+    this.defaultParts = colorParts(defaultColor, presets); // null: there is no default
+    this.draft = colorParts(value, presets) ?? this.startParts();
+    this.isSplit = this.draft.light !== this.draft.dark; // one color per mode
+    this.invalidFields = new Set(); // the fields whose text is no color
+    const group = new SettingGroup(parentEl).setHeading("Color");
+    this.rowsEl = group.listEl;
+    this.addRows(group, hasStrength);
+    this.showDraft();
+  }
+
+  startParts() {
+    return { ...(this.defaultParts ?? colorParts(COLOR_START)) };
+  }
+
+  get css() {
+    return colorCss(this.draft, this.presets);
+  }
+
+  get isDefault() {
+    return this.defaultParts !== null && colorCss(this.defaultParts, this.presets) === this.css;
+  }
+
+  get value() {
+    return this.isDefault ? null : shortColorValue(this.draft);
+  }
+
+  get isValid() {
+    return this.invalidFields.size === 0;
+  }
+
+  addRows(group, hasStrength) {
+    if (this.defaultParts !== null) {
+      group.addExtraButton((button) => {
+        this.defaultButton = button;
+        button.setIcon(RESET_ICON).setTooltip("Back to the default color").onClick(() => this.backToDefault());
+      });
+    }
+    this.fields = [
+      this.addField(group, "base", "Color"),
+      this.addField(group, "light", "In light mode"),
+      this.addField(group, "dark", "In dark mode"),
+    ];
+    group.addSetting((row) =>
+      row.setName("Separate light and dark colors").addToggle((toggle) => {
+        this.splitToggle = toggle;
+        toggle.setValue(this.isSplit).onChange((isSplit) => this.setSplit(isSplit));
+      })
+    );
+    if (!hasStrength) return;
+    group.addSetting((row) =>
+      row.setName("Strength").addSlider((slider) => {
+        this.strengthSlider = slider;
+        slider
+          .setLimits(0, COLOR_FULL_STRENGTH, 1)
+          .setValue(this.draft.strength)
+          .setDisplayFormat((percent) => sliderText({ unit: "%" }, percent))
+          .setInstant(true)
+          .onChange((percent) => {
+            if (percent === this.draft.strength) return;
+            this.draft.strength = percent;
+            this.changed();
+          });
+      })
+    );
+  }
+
+  // One color of the draft (part: base, light or dark): the presets, a text field for any CSS color, a picker
+  addField(group, part, name) {
+    const field = { part };
+    group.addSetting((row) => {
+      field.row = row.setName(name);
+      if (Object.keys(this.presets).length > 0) {
+        const names = Object.entries(this.presets).map(([id, preset]) => [id, preset.name]);
+        row.addDropdown((dropdown) => {
+          field.presetEl = dropdown.selectEl;
+          dropdown
+            .addOptions({ ...Object.fromEntries(names), [CUSTOM_COLOR_ID]: "Custom" })
+            // Custom starts from the preset's color, which the picker shows
+            .onChange((id) => this.setColor(field, id === CUSTOM_COLOR_ID ? field.pickerEl.value : id));
+        });
+      }
+      row.addText((text) => {
+        field.textEl = text.inputEl;
+        text.inputEl.style.width = COLOR_TEXT_WIDTH;
+        text.inputEl.setAttribute("aria-label", `${name}: CSS color`);
+        text.onChange((color) => this.setColor(field, color));
+      });
+      addLiveColorPicker(row, COLOR_START, (color) => this.setColor(field, color));
+      field.pickerEl = row.controlEl.querySelector('input[type="color"]');
+    });
+    return field;
+  }
+
+  setColor(field, color) {
+    const isValid = colorParts(color, this.presets) !== null;
+    this.markField(field, isValid);
+    if (!isValid) return;
+    this.draft[field.part] = color.trim();
+    if (field.part === "base") this.useBaseInBothModes();
+    this.changed();
+  }
+
+  markField(field, isValid) {
+    field.row.setErrorMessage(isValid ? null : INVALID_COLOR_TEXT);
+    if (isValid) this.invalidFields.delete(field);
+    else this.invalidFields.add(field);
+  }
+
+  useBaseInBothModes() {
+    this.draft.light = this.draft.base;
+    this.draft.dark = this.draft.base;
+  }
+
+  setSplit(isSplit) {
+    if (isSplit === this.isSplit) return;
+    this.isSplit = isSplit;
+    this.useBaseInBothModes();
+    this.redraw();
+  }
+
+  backToDefault() {
+    this.draft = this.startParts();
+    this.isSplit = this.draft.light !== this.draft.dark;
+    this.redraw();
+  }
+
+  // Other rows show now: an error in a hidden one would block Save
+  redraw() {
+    for (const field of this.fields) this.markField(field, true);
+    this.changed();
+  }
+
+  changed() {
+    this.showDraft();
+    this.onChange(this.css);
+  }
+
+  /* Only the rows in use are in the box, at its top: a hidden first row would
+     leave the divider of the next one at the edge */
+  placeFields() {
+    const isUsed = ({ part }) => (part === "base") !== this.isSplit;
+    const isInBox = ({ row }) => row.settingEl.parentElement === this.rowsEl;
+    if (this.fields.every((field) => isInBox(field) === isUsed(field))) return; // moving a row would take its focus
+    for (const { row } of this.fields) row.settingEl.remove();
+    this.rowsEl.prepend(...this.fields.filter(isUsed).map(({ row }) => row.settingEl));
+  }
+
+  // Bring the rows in line with the draft; a field being typed in, or with an invalid text, keeps its text
+  showDraft() {
+    this.placeFields();
+    for (const field of this.fields) {
+      const { part, presetEl, textEl, pickerEl } = field;
+      const color = this.draft[part];
+      const isPreset = Object.hasOwn(this.presets, color);
+      if (presetEl) presetEl.value = isPreset ? color : CUSTOM_COLOR_ID;
+      textEl.toggle(!isPreset);
+      if (!textEl.isActiveElement() && !this.invalidFields.has(field)) textEl.value = color;
+      const resolved = resolveCssColor(this.modeBoxes[part] ?? this.rowsEl, colorCss(color, this.presets));
+      if (resolved) pickerEl.value = resolved.hex;
+    }
+    this.defaultButton?.setDisabled(this.isDefault);
+    // setValue calls onChange, which returns at once for the value it already has
+    this.splitToggle.setValue(this.isSplit);
+    this.strengthSlider?.setValue(this.draft.strength);
+  }
+}
+
+/* The window for one color. Nothing reaches the plugin before Save; Cancel,
+   Esc and a click outside only close it. options: those of ColorSettings
+   (value, defaultColor, presets, hasStrength) and
+   - title: the window's title;
+   - drawPreview(boxEl): draws the sample in one of the two mode boxes and
+     returns { show, release }. show(css) shows the sample in a CSS color, at
+     the start and on every change; a canvas gets its numbers from
+     resolveCssColor(boxEl, css). release, optional, frees what the sample
+     holds outside its elements. The sample's CSS must reach only the sample;
+   - onSave(value): the color value to save, null for the default;
+   - removeText, onRemove: a red button that removes the thing itself. */
+class ColorWindow extends Modal {
+  constructor(app, options) {
+    super(app);
+    this.options = options;
+    this.samples = []; // what drawPreview returned, one per mode
+  }
+
+  onOpen() {
+    const { title, drawPreview, onSave, removeText, onRemove, ...colorOptions } = this.options;
+    this.titleEl.setText(title);
+    const { previewEl, settingsEl } = layOutPreviewDialog(this);
+    const modeBoxes = addModeBoxes(previewEl);
+    this.samples = [modeBoxes.light, modeBoxes.dark].map((boxEl) => drawPreview(boxEl));
+    const show = (css) => {
+      for (const sample of this.samples) sample.show(css);
+    };
+    const settings = new ColorSettings(settingsEl, { ...colorOptions, modeBoxes, onChange: show });
+    show(settings.css);
+
+    const remove = () => {
+      this.close();
+      onRemove();
+    };
+    const save = () => {
+      if (!settings.isValid) return; // the field says why
+      this.close();
+      onSave(settings.value);
+    };
+    addDialogButtons(this, { removeText, onRemove: onRemove ? remove : null, onSave: save });
+  }
+
+  onClose() {
+    for (const sample of this.samples) sample.release?.();
+    this.samples = [];
+    this.contentEl.empty();
+  }
+}
+
+/* A swatch on a settings row that opens the window. options: ColorWindow's;
+   onSave is called after the swatch has taken the new color. */
+function addColorButton(row, app, options) {
+  const { title, defaultColor, presets } = options;
+  let { value } = options;
+  const buttonEl = row.controlEl.createEl("button", { attr: { "aria-label": title } });
+  Object.assign(buttonEl.style, {
+    flex: "none",
+    width: "var(--size-4-8)",
+    height: "var(--size-4-6)",
+    padding: "0",
+    border: "1px solid var(--background-modifier-border-hover)",
+    boxShadow: "none",
+  });
+  const paint = () => {
+    buttonEl.style.background = colorCss(value, presets) ?? colorCss(defaultColor, presets) ?? "transparent";
+  };
+  paint();
+  const onSave = (picked) => {
+    value = picked;
+    paint();
+    options.onSave(picked);
+  };
+  buttonEl.addEventListener("click", () => new ColorWindow(app, { ...options, value, onSave }).open());
+}
+
+// The button row: Cancel and Save, and on the left Remove, when there is something to remove
+function addDialogButtons(modal, { removeText, onRemove, onSave }) {
+  const buttonsEl = modal.modalEl.createDiv({ cls: "modal-button-container" }); // Obsidian's modal button row
+  const addButton = (text, cls, onClick) => buttonsEl.createEl("button", { text, cls }).addEventListener("click", onClick);
+  if (onRemove) addButton(removeText, `${WARNING_BUTTON_CLASS} ${LEFT_BUTTON_CLASS}`, onRemove);
+  addButton("Cancel", "mod-cancel", () => modal.close());
+  addButton("Save", ACCENT_BUTTON_CLASS, onSave);
+}
+// ---- end shared: preview-dialog ----
+
+// ---- shared: sample-note ----
+/* A note in Reading view, to be filled by fillSampleNote; returns its view
+   element. A tab's element (.workspace-leaf) goes around it, since the side
+   margins of a note are set only inside one; what makes that element fill a
+   tab is taken back here. */
+function createSampleNote(parentEl) {
+  const leafEl = parentEl.createDiv({ cls: "workspace-leaf" });
+  Object.assign(leafEl.style, { display: "block", height: "auto", overflow: "visible", backgroundColor: "transparent" });
+  leafEl.style.setProperty("contain", "none", "important"); // app.css has contain: strict !important
+  const viewEl = leafEl.createDiv({ cls: "markdown-preview-view markdown-rendered" });
+  // The box has its own space around the note; the text a little smaller than in a note, so more of it fits
+  Object.assign(viewEl.style, {
+    height: "auto",
+    paddingBlock: "0",
+    scrollbarGutter: "auto",
+    fontSize: "calc(var(--font-text-size) * 0.875)",
+  });
+  return viewEl;
+}
+
+/* Put rendered blocks into a sample note, each in a <div class="el-p">,
+   "el-ul"..., as Reading view does: the space between two blocks depends on
+   it. Before them, the empty element Reading view starts with, which
+   takes the space above the first block away. */
+function fillSampleNote(viewEl, blockEls) {
+  const sectionEl = createDiv({ cls: "markdown-preview-section" });
+  sectionEl.createDiv({ cls: "markdown-preview-pusher" });
+  for (const blockEl of blockEls) sectionEl.createDiv({ cls: `el-${blockEl.tagName.toLowerCase()}` }).append(blockEl);
+  viewEl.replaceChildren(sectionEl);
+}
+// ---- end shared: sample-note ----
+
+// ---- shared: rendered-sample ----
+/* A sample note's Markdown rendered by Obsidian (MarkdownRenderer, public
+   API), so the post-processors run on it as on any note, other plugins'
+   too. Returns its blocks, for fillSampleNote, and the component that holds
+   what the renderer attached to them: unload it when they go. */
+const SAMPLE_NOTE_PATH = "Example.md"; // a note in no folder
+
+async function renderSampleBlocks(app, markdown) {
+  const component = new Component();
+  component.load();
+  const renderedEl = createDiv();
+  try {
+    await MarkdownRenderer.render(app, markdown, renderedEl, SAMPLE_NOTE_PATH, component);
+  } catch (error) {
+    component.unload();
+    throw error;
+  }
+  return { blockEls: [...renderedEl.children], component };
+}
+// ---- end shared: rendered-sample ----
+
+/* The sliders whose value the code computes with: their range and default,
+   used by the row in GROUPS and by minimapNumber. All in whole steps. */
+const MINIMAP_ROW_HEIGHT = { min: 2, max: 6, step: 1, default: 3 }; // px; under 2 there is no room for a gap
+const MINIMAP_ROW_CHARS = { min: 40, max: 160, step: 10, default: 90 };
+const MINIMAP_FIGURE_ROWS = { min: 3, max: 20, step: 1, default: 7 }; // 2026-12-26: about 6 to 8 rows
+const MINIMAP_SCROLL_SPEED = { min: 25, max: 300, step: 25, default: 100 }; // % of MINIMAP_WHEEL_SPEED
+const MINIMAP_BAR_SHARE = 2 / 3; // of a row's height, taken by a text bar; the rest is the gap to the next row
+
+// A saved slider value as a whole number in its range; the default when it is no number
+function minimapNumber(value, { min, max, default: fallback }) {
+  return Number.isFinite(value) ? clamp(Math.round(value), min, max) : fallback;
+}
+
+/* The sizes the strip is laid out and drawn with, from the settings:
+   - rowPx: height of one row (CSS px);
+   - barPx: height of a text bar in its row, whole px so it stays sharp;
+   - rowChars: characters per row, a longer line wraps onto more rows;
+   - maxIndent: indent cap in characters, so a deeply indented line keeps
+     room for its text;
+   - blockRows: rows a figure takes.
+   parseMinimap keeps them with the lines it wrapped by them
+   (parsed.metrics), so a strip is always drawn with the sizes it was laid
+   out with. */
+function minimapMetrics(settings) {
+  const rowPx = minimapNumber(settings.minimapRowHeight, MINIMAP_ROW_HEIGHT);
+  const rowChars = minimapNumber(settings.minimapRowChars, MINIMAP_ROW_CHARS);
+  return {
+    rowPx,
+    barPx: Math.round(rowPx * MINIMAP_BAR_SHARE),
+    rowChars,
+    maxIndent: Math.floor(rowChars / 2),
+    blockRows: minimapNumber(settings.minimapFigureHeight, MINIMAP_FIGURE_ROWS),
+  };
+}
+
 /* Figures in the minimap (2026-12-26, ticket #176): a line that
    embeds an SVG figure is drawn as a flat block with an edge on its left,
-   like a callout, MINIMAP_BLOCK_ROWS rows tall. Its look, chosen by the owner
+   like a callout, as many rows tall as the Figure height slider says. Its look, chosen by the owner
    from four live previews, all in one place. The Figure opacity slider is
    the edge's opacity; the block's is MINIMAP_BLOCK_FILL_SHARE of it (0.4
    and 0.044 at the default; 2026-12-26: fainter than the preview,
@@ -731,9 +2709,10 @@ const MINIMAP_BLOCK_OPACITY_PCT = 40; // the slider's default
 /* The colors of the minimap's parts (2026-12-26: "all the colors of
    the minimap, with some standard colors, the main accent of obsidian or
    adding custom ones"). settings.minimapColors holds the parts that are not
-   on their default: part id -> a name of MINIMAP_COLOR_PRESETS or
-   "#rrggbb"; anything else in it counts as the default (minimapColorChoice).
-   A color replaces only the hue: each part keeps its opacity and size.
+   on their default: part id -> a color value (colorParts), whose names are
+   those of minimapColorPresets; anything else in it counts as the default.
+   Each part keeps its size and its opacity, which the strength of a color
+   value multiplies.
 
    A part: id; name and short, the texts of its row; desc, more to say, for
    the info button; css, its default color (all variables checked in 1.15.1
@@ -774,7 +2753,7 @@ const MINIMAP_COLOR_PARTS = [
     id: "frame",
     name: "Frame",
     short: "The frame over the part in view.",
-    desc: ["The border and the fill change together.", "Their strength stays with the Marker strength slider."],
+    desc: ["The border and the fill change together.", "The Marker strength slider sets how strongly they are drawn; the color's own strength lowers it further."],
     css: "var(--interactive-accent)",
     isElement: true,
   },
@@ -786,7 +2765,7 @@ const MINIMAP_COLOR_PARTS = [
     isElement: true,
   },
 ];
-// The choices beside "Default" and "Custom...": the theme's own colors, so they follow light and dark mode
+// The choices beside "Default" and "Custom": the theme's own colors, so they follow light and dark mode
 const MINIMAP_COLOR_PRESETS = {
   accent: { name: "Obsidian accent", css: "var(--interactive-accent)" },
   red: { name: "Red", css: "var(--color-red)" },
@@ -799,41 +2778,35 @@ const MINIMAP_COLOR_PRESETS = {
   pink: { name: "Pink", css: "var(--color-pink)" },
   gray: { name: "Gray", css: "var(--text-muted)" },
 };
-const MINIMAP_CUSTOM_COLOR = /^#[0-9a-f]{6}$/i; // what a color input gives (MDN: input type="color")
+const MINIMAP_DEFAULT_COLOR = "default"; // the name of a part's own color among its presets
 
-// A part's saved choice, a preset's name or "#rrggbb"; null: its default, also for anything not valid
-function minimapColorChoice(saved, partId) {
-  const choice = saved?.[partId];
-  if (typeof choice !== "string") return null;
-  return Object.hasOwn(MINIMAP_COLOR_PRESETS, choice) || MINIMAP_CUSTOM_COLOR.test(choice) ? choice : null;
-}
+// The presets of a part: its own color, then the ones every part has
+const minimapColorPresets = (part) => ({
+  [MINIMAP_DEFAULT_COLOR]: { name: "Default", css: part.css },
+  ...MINIMAP_COLOR_PRESETS,
+});
 
-// The saved colors with one part changed (choice null: back to its default); undefined when every part is on its default
-function minimapColorsWith(saved, partId, choice) {
-  const choices = MINIMAP_COLOR_PARTS.map(({ id }) => [id, id === partId ? choice : minimapColorChoice(saved, id)]);
-  const changed = choices.filter(([, value]) => value !== null);
-  return changed.length > 0 ? Object.fromEntries(changed) : undefined;
-}
-
-// A part's color as CSS, with the theme's variables in it
+// A part's color as CSS, with the theme's variables in it. saved: settings.minimapColors
 function minimapColorCss(part, saved) {
-  const choice = minimapColorChoice(saved, part.id);
-  if (choice === null) return part.css;
-  return MINIMAP_COLOR_PRESETS[choice]?.css ?? choice;
+  return colorCss(saved?.[part.id], minimapColorPresets(part)) ?? part.css;
 }
 
-/* The same for a canvas, which knows no variables: each one replaced by
-   readVariable(name). When the theme lacks one, the part's default color,
-   then its fallback; "" when that is missing too. */
-function minimapCanvasColor(part, saved, readVariable) {
-  for (const css of [minimapColorCss(part, saved), part.css, part.fallback]) {
-    if (!css) continue;
-    const names = [...css.matchAll(/var\((--[\w-]+)\)/g)].map((match) => match[1]);
-    const values = names.map(readVariable);
-    if (values.some((value) => value === "")) continue;
-    return names.reduce((text, name, index) => text.replace(`var(${name})`, () => values[index]), css);
+/* The same for a canvas, which knows no variables, as it looks inside el
+   now. When the theme lacks a variable, the part's default color, then its
+   fallback; "" when that is missing too. */
+function minimapCanvasColor(el, part, saved) {
+  for (const css of new Set([minimapColorCss(part, saved), part.css, part.fallback ?? part.css])) {
+    const color = resolveCssColor(el, css);
+    if (color === null) continue;
+    return color.alpha === 1 ? color.hex : `rgb(from ${color.hex} r g b / ${color.alpha})`;
   }
   return "";
+}
+
+// The colors of the parts drawn on the canvas: part id -> color. Costs a style calculation for each
+function minimapCanvasColors(el, saved) {
+  const parts = MINIMAP_COLOR_PARTS.filter((part) => !part.isElement);
+  return Object.fromEntries(parts.map((part) => [part.id, minimapCanvasColor(el, part, saved)]));
 }
 
 /* Minimap for notes (2026-12-01): the look of the strip class NoteMinimaps
@@ -847,11 +2820,11 @@ const CSS_NOTE_MINIMAP = (settings) => {
   const look = viewportMarkerLook(settings.minimapMarkerStrength);
   const right = settings.minimapSide === "right";
   const cssOf = (partId) => minimapColorCss(MINIMAP_COLOR_PARTS.find(({ id }) => id === partId), settings.minimapColors);
-  /* The frame's rules (shared code) use --interactive-accent, so another
-     color is set as that variable on the frame alone. Never as itself: a
-     variable that refers to itself has no value (CSS Variables 1). */
-  const frameColor = cssOf("frame");
-  const frameAccent = frameColor === "var(--interactive-accent)" ? "" : `--interactive-accent: ${frameColor};\n  `;
+  /* The frame's rules (shared code) are written in the accent color: another
+     color takes its place in them. Never set as --interactive-accent itself:
+     a color made from the accent would refer to itself, and such a variable
+     has no value (CSS Variables 1). */
+  const frameRules = viewportFrameRules(look).replaceAll("var(--interactive-accent)", () => cssOf("frame"));
   return `
 .interface-tweaks-minimap {
   position: absolute;
@@ -890,11 +2863,11 @@ const CSS_NOTE_MINIMAP = (settings) => {
      element with its own layer can be run off the main thread (MDN, "CSS
      and JavaScript animation performance"), so it carries the frame on
      between two updates. Linear: the glide already eases (glideStep). */
-  transition: transform ${MINIMAP_FRAME_TRANSITION_MS}ms linear;
+  transition: ${settings.minimapSmoothScroll ? `transform ${MINIMAP_FRAME_TRANSITION_MS}ms linear` : "none"};
   box-sizing: border-box;
   pointer-events: none;
   opacity: ${look.opacity};
-  ${frameAccent}${viewportFrameRules(look)}
+  ${frameRules}
 }
 
 .interface-tweaks-minimap {
@@ -961,16 +2934,392 @@ const CSS_NOTE_MINIMAP = (settings) => {
 `;
 };
 
-const COLORS_GROUP = "Colors"; // the settings tab of MinimapSettingTab
-const MINIMAP_SWATCH_SIZE = "18px"; // the color square of a row in it
-const MINIMAP_PICKER_START = "#888888"; // a color picker's start when the part's color cannot be read
+const COLORS_GROUP = "Colors"; // the settings page of MinimapSettingTab
+
+/* ---- The example of the settings pages (`preview` in GROUPS) ----
+   A short note in Reading view with its strip. The strip is parsed, laid
+   out, painted and styled by the functions and the CSS of the real one. The
+   frame covers the part of the text in view and follows its scroll: each
+   block's height and number of source lines go to readingLineAtHeight,
+   which reads the real Reading view the same way.
+   On a scrolled page (shrink) the note is a low window on the same text,
+   its letters as large as before; the strip shows nearly all its rows, unless
+   they are set taller.
+   The settings of movement have nothing to show in a still note, so a change
+   of one plays a short move (showChange): a step of the wheel on the strip,
+   a jump, a steady scroll, or the heading's name. */
+const MINIMAP_SAMPLE_HEIGHT_PX = 260; // at the default sizes the whole sample fits on a strip this tall
+const MINIMAP_SAMPLE_SMALL_HEIGHT_PX = 112; // of the small version: at the default sizes nearly the whole strip shows
+const MINIMAP_SAMPLE_FADE = "28px"; // the text fades out where the box cuts it
+const MINIMAP_SAMPLE_CURSOR_LINE = 7; // counted from 0: the paragraph under the title
+const MINIMAP_SAMPLE_FIGURE = "figure.svg";
+const MINIMAP_SAMPLE_WHEEL_PX = 50; // half a step of a common mouse wheel: the note is short
+const MINIMAP_SAMPLE_START_MS = 250; // at the top this long, so the start of the move is seen
+const MINIMAP_SAMPLE_STAY_MS = 1200; // where a move ended, before the text goes back
+const MINIMAP_SAMPLE_SCROLL_MS = 1600; // the steady scroll through the whole note
+const MINIMAP_SAMPLE_LABEL_MS = 2500; // the heading's name stays this long
+// Not shown in the text: there for its color on the strip
+const MINIMAP_SAMPLE_FRONTMATTER = ["---", "title: Sample note", "tags: example", "---"].join("\n");
+const MINIMAP_SAMPLE_BLOCKS = [
+  "# A sample note",
+  "The strip beside this note is its minimap. Every line of text is a bar, as long as the line, and the frame covers the part in view. Scroll the text and the frame moves with it.",
+  "## Code",
+  ["```js", "function addTax(price) {", "  const tax = price * 0.2;", "  return price + tax;", "}", "```"].join("\n"),
+  "## Figure",
+  `![[${MINIMAP_SAMPLE_FIGURE}]]`,
+  "The figure above is a faint block on the strip, with a colored edge.",
+  "> [!note] A callout\n> Quotes and callouts have an edge too.",
+  "## List",
+  "- The first item\n- The second item, a little longer\n- The third item",
+  "A last paragraph, long enough to fill more than one row of the strip, so that the shape of a real text shows on it as well.",
+];
+const MINIMAP_SAMPLE_TEXT = [MINIMAP_SAMPLE_FRONTMATTER, ...MINIMAP_SAMPLE_BLOCKS].join("\n\n");
+// The figure as shown: a plain gray drawing, which suits light and dark mode
+const MINIMAP_SAMPLE_SVG = [
+  '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="120" fill="none" stroke="#8a8f98" stroke-width="2">',
+  '<rect x="1" y="1" width="358" height="118" rx="6"/><path d="M30 95C110 95 130 30 200 30S280 70 330 25"/></svg>',
+].join("");
+
+// A sample's parse, with its figure "found", as NoteMinimaps.parseText and placeFigures lay a note out
+function parseMinimapSample(settings, text = MINIMAP_SAMPLE_TEXT) {
+  const parsed = parseMinimap(text, minimapMetrics(settings), settings.minimapFigures);
+  const lines = minimapLinesWithFigures(parsed.lines, parsed.embedLines, new Set([MINIMAP_SAMPLE_FIGURE]), parsed.metrics);
+  return { ...parsed, lines, rowStart: minimapRowStart(lines, new Set()) };
+}
+
+/* The shown blocks as the sections of a Reading view's renderer, with the
+   fields readingLineAtHeight reads. A block reaches to the next one, and its
+   lines include the blank one after it. The frontmatter has lines but no
+   height, so the frame leaves it out. */
+function minimapSampleSections(viewEl, sectionEls) {
+  const viewTop = viewEl.getBoundingClientRect().top - viewEl.scrollTop;
+  const tops = sectionEls.map((el) => el.getBoundingClientRect().top - viewTop);
+  const section = (source, height) => ({ computed: true, shown: true, lines: source.split("\n").length + 1, height });
+  return [
+    section(MINIMAP_SAMPLE_FRONTMATTER, 0),
+    ...MINIMAP_SAMPLE_BLOCKS.map((source, index) =>
+      section(source, (tops[index + 1] ?? viewEl.scrollHeight) - (index === 0 ? 0 : tops[index]))
+    ),
+  ];
+}
+
+/* A settings page hides every h1 and styles h2 to h4 as its own (1.16.2
+   app.css, .vertical-tab-content): give a sample's heading the look it has in a
+   note, from the theme's variables for its level */
+function restoreHeadingLook(headingEl) {
+  const level = headingEl.tagName.toLowerCase(); // "h1"
+  Object.assign(headingEl.style, {
+    display: "block",
+    padding: "0",
+    marginBlockEnd: "var(--p-spacing)",
+    color: `var(--${level}-color)`,
+    fontSize: `var(--${level}-size)`,
+    fontWeight: `var(--${level}-weight)`,
+  });
+}
+
+function drawMinimapSample(plugin, sampleEl) {
+  const noteEl = sampleEl.createDiv();
+  Object.assign(noteEl.style, { position: "relative", overflow: "hidden" });
+  const textEl = noteEl.createDiv();
+  const viewEl = createSampleNote(textEl);
+  Object.assign(viewEl.style, {
+    paddingInline: "0 var(--size-4-3)", // the end side has the scrollbar
+    fontSize: "var(--font-ui-small)",
+  });
+  const stripEl = noteEl.createDiv({ cls: MINIMAP_CLASS });
+  // The wheel and the heading's name work on it, a click does not: no pointing hand
+  Object.assign(stripEl.style, { top: "0", cursor: "default" });
+  const canvasEl = stripEl.createEl("canvas");
+  const cursorEl = stripEl.createDiv({ cls: MINIMAP_CURSOR_CLASS }); // here so its color shows; a real strip has it while editing
+  const frameEl = stripEl.createDiv({ cls: MINIMAP_FRAME_CLASS });
+  const labelEl = noteEl.createDiv({ cls: MINIMAP_LABEL_CLASS });
+
+  /* What NoteMinimaps reads and keeps of a tab in paint, showLabel, glide and
+     readingViewport; parsed is set by every refresh, geometry and renderer
+     by placeFrame */
+  const state = {
+    win: windowOf(stripEl),
+    stripEl,
+    canvasEl,
+    labelEl,
+    labelText: null,
+    labelCache: new Map(),
+    size: { top: 0, height: MINIMAP_SAMPLE_HEIGHT_PX },
+    parsed: null,
+    geometry: null,
+    previewEl: viewEl,
+    renderer: null,
+    opening: null,
+    shownTop: null,
+    frameHeight: null,
+    glideTime: null,
+    trackSample: null,
+    trackRate: null,
+    settleTimer: null,
+  };
+  const setHeight = (height) => {
+    state.size.height = height;
+    for (const el of [noteEl, viewEl, stripEl]) el.style.height = `${height}px`;
+  };
+  setHeight(MINIMAP_SAMPLE_HEIGHT_PX);
+  // The real strips' code, except that "draw again" draws this one
+  const minimaps = Object.create(plugin.noteMinimaps, { markChanged: { value: () => askFrame() } });
+  let sectionEls = []; // the shown blocks, once rendered
+  let component = null; // of the rendered text (renderSampleBlocks)
+  let resizeObserver = null;
+  let rendering = null;
+  let isReleased = false;
+  let frameId = null; // of the frame asked for
+  let moveTimer = null; // the next part of the move that shows a setting
+  let scrollTopBefore = null; // where the text was before that move, or null
+  let lastSettings = null; // as they were at the last refresh
+
+  // isSnap: go straight to the exact place, as a real strip does on a new size or text
+  const placeFrame = (isSnap) => {
+    const { scrollTop, clientHeight, scrollHeight } = viewEl;
+    const isAtEnd = scrollTop + clientHeight >= scrollHeight - 1; // the browser rounds the two sizes
+    const fadeTop = scrollTop > 0 ? MINIMAP_SAMPLE_FADE : "0px";
+    const fadeBottom = isAtEnd ? "0px" : MINIMAP_SAMPLE_FADE;
+    viewEl.style.maskImage = `linear-gradient(transparent, black ${fadeTop}, black calc(100% - ${fadeBottom}), transparent)`;
+    if (!plugin.settings.noteMinimap || clientHeight === 0) return;
+
+    const sections = minimapSampleSections(viewEl, sectionEls);
+    state.renderer = { sections, getScroll: () => readingLineAtHeight({ sections }, scrollTop) };
+    const { rowStart, metrics } = state.parsed;
+    const { top, bottom } = minimaps.readingViewport(state, isSnap);
+    const height = minimapFrameHeight(rowStart, top, bottom, state.size.height, metrics.rowPx);
+    const jumps = isSnap || !plugin.settings.minimapSmoothScroll;
+    minimaps.glide(state, rowAtLine(rowStart, top) * metrics.rowPx, height, { jumpTop: jumps, jumpHeight: jumps, holdHeight: false });
+    const frame = minimapGeometryAt(rowStart, state.shownTop, state.frameHeight, state.size.height, metrics.rowPx);
+    state.geometry = frame;
+    frameEl.style.transform = `translateY(${frame.top}px)`;
+    frameEl.style.height = `${frame.height}px`;
+    // Tall rows make the sample longer than its strip, which then scrolls; the canvas is painted that far (paintStrip)
+    for (const el of [canvasEl, cursorEl]) el.style.transform = `translateY(${-frame.offset}px)`;
+  };
+
+  const askFrame = () => {
+    if (frameId !== null || isReleased) return;
+    frameId = state.win.requestAnimationFrame(() => {
+      frameId = null;
+      placeFrame(false);
+    });
+  };
+
+  const moveLater = (run, ms) => {
+    state.win.clearTimeout(moveTimer);
+    moveTimer = state.win.setTimeout(run, ms);
+  };
+  const endMove = () => {
+    state.win.clearTimeout(moveTimer);
+    minimaps.hideLabel(state);
+    if (scrollTopBefore !== null) viewEl.scrollTop = scrollTopBefore;
+    scrollTopBefore = null;
+  };
+  // From the top of the text: move(), then back to where the text was
+  const playMove = (move) => {
+    scrollTopBefore ??= viewEl.scrollTop;
+    viewEl.scrollTop = 0;
+    moveLater(() => {
+      move();
+      moveLater(endMove, MINIMAP_SAMPLE_STAY_MS);
+    }, MINIMAP_SAMPLE_START_MS);
+  };
+  // Through the whole text at one speed, as with a finger on a touchpad
+  const playScroll = () => {
+    scrollTopBefore ??= viewEl.scrollTop;
+    const { performance } = state.win;
+    const start = performance.now();
+    const step = () => {
+      const share = Math.min(1, (performance.now() - start) / MINIMAP_SAMPLE_SCROLL_MS);
+      viewEl.scrollTop = share * (viewEl.scrollHeight - viewEl.clientHeight);
+      moveLater(share < 1 ? step : endMove, share < 1 ? 0 : MINIMAP_SAMPLE_STAY_MS);
+    };
+    step();
+  };
+  const playLabel = () => {
+    const { rowStart, metrics } = state.parsed;
+    const { line } = state.parsed.headings[1]; // the first one under the title
+    minimaps.showLabel(state, rowStart[line] * metrics.rowPx - state.geometry.offset + metrics.rowPx);
+    moveLater(endMove, MINIMAP_SAMPLE_LABEL_MS);
+  };
+
+  // Play the move of the setting that differs from the last refresh, if it has one
+  const showChange = () => {
+    const { settings } = plugin;
+    const old = lastSettings;
+    lastSettings = { ...settings };
+    if (old === null || !settings.noteMinimap) return;
+    const hasChanged = (key) => settings[key] !== old[key];
+    if (hasChanged("minimapHeadingLabel")) {
+      endMove();
+      if (settings.minimapHeadingLabel) playLabel();
+      return;
+    }
+    if (state.win.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const wheelStep = { deltaY: MINIMAP_SAMPLE_WHEEL_PX, deltaMode: 0, ctrlKey: false, preventDefault: () => {} };
+    if (hasChanged("minimapScrollSpeed")) playMove(() => minimaps.scrollByWheel(viewEl, wheelStep));
+    else if (hasChanged("minimapSmoothScroll")) playMove(() => (viewEl.scrollTop = viewEl.scrollHeight));
+    else if (hasChanged("minimapTrackingLightness")) playScroll();
+  };
+
+  const renderText = async () => {
+    const figure = `![figure](data:image/svg+xml,${encodeURIComponent(MINIMAP_SAMPLE_SVG)})`;
+    const markdown = MINIMAP_SAMPLE_BLOCKS.join("\n\n").replace(`![[${MINIMAP_SAMPLE_FIGURE}]]`, figure);
+    const rendered = await renderSampleBlocks(plugin.app, markdown);
+    if (isReleased) {
+      rendered.component.unload();
+      return;
+    }
+    component = rendered.component;
+    rendered.blockEls.filter((blockEl) => /^H[1-6]$/.test(blockEl.tagName)).forEach(restoreHeadingLook);
+    fillSampleNote(viewEl, rendered.blockEls);
+    sectionEls = rendered.blockEls.map((blockEl) => blockEl.parentElement);
+    // The text wraps anew when the page or the strip changes width, and grows when the figure has loaded
+    resizeObserver = new (windowOf(viewEl).ResizeObserver)(() => placeFrame(true));
+    resizeObserver.observe(viewEl.firstElementChild);
+    viewEl.addEventListener("scroll", () => placeFrame(false), { passive: true });
+  };
+
+  const paintStrip = () => {
+    const width = stripEl.clientWidth;
+    if (width === 0) return; // a hidden page has no size
+    // The canvas is larger than the strip, as in NoteMinimaps.draw
+    const canvasHeight = state.size.height + 2 * MINIMAP_PAINT_MARGIN_PX;
+    state.win = windowOf(stripEl); // the page is drawn before it is in its window
+    plugin.noteMinimaps.paint(state, width, canvasHeight, -MINIMAP_PAINT_MARGIN_PX);
+    const { rowStart, metrics } = state.parsed;
+    const [cursorRow, nextRow] = rowStart.slice(MINIMAP_SAMPLE_CURSOR_LINE);
+    cursorEl.style.top = `${cursorRow * metrics.rowPx}px`;
+    cursorEl.style.height = `${(nextRow - cursorRow) * metrics.rowPx}px`;
+  };
+
+  stripEl.addEventListener("pointermove", (event) => {
+    if (state.geometry) plugin.noteMinimaps.showLabel(state, event.clientY - stripEl.getBoundingClientRect().top);
+  });
+  stripEl.addEventListener("pointerleave", () => plugin.noteMinimaps.hideLabel(state));
+  // The user takes over: a move that plays ends where it is
+  for (const name of ["wheel", "pointerdown"]) {
+    const takeOver = () => {
+      if (scrollTopBefore === null) return;
+      state.win.clearTimeout(moveTimer);
+      scrollTopBefore = null;
+    };
+    noteEl.addEventListener(name, takeOver, { capture: true, passive: true });
+  }
+  // passive: false, as in NoteMinimaps.follow
+  stripEl.addEventListener("wheel", (event) => plugin.noteMinimaps.scrollByWheel(viewEl, event), { passive: false });
+
+  const refresh = async () => {
+    const { settings } = plugin;
+    stripEl.toggle(settings.noteMinimap);
+    // The text keeps the strip's width free on its side, as a note does, and stays a little away from it
+    const reserved = settings.noteMinimap ? `calc(${settings.minimapWidth}px + var(--size-4-4))` : "0";
+    const isRight = settings.minimapSide === "right";
+    textEl.style.marginInline = isRight ? `0 ${reserved}` : `${reserved} 0`;
+    state.parsed = parseMinimapSample(settings);
+    if (settings.noteMinimap) paintStrip();
+    rendering ??= renderText();
+    await rendering;
+    if (isReleased) return;
+    placeFrame(true);
+    showChange();
+  };
+  // Between the full height (share 0) and the small one (1), the strip painted
+  // anew (keepInView)
+  const shrink = (share) => {
+    setHeight(sizeBetween(MINIMAP_SAMPLE_HEIGHT_PX, MINIMAP_SAMPLE_SMALL_HEIGHT_PX, share));
+    if (state.parsed === null) return;
+    if (plugin.settings.noteMinimap) paintStrip();
+    placeFrame(true);
+  };
+  const release = () => {
+    isReleased = true;
+    state.win.cancelAnimationFrame(frameId);
+    state.win.clearTimeout(moveTimer);
+    state.win.clearTimeout(state.settleTimer);
+    resizeObserver?.disconnect();
+    component?.unload();
+  };
+  return { refresh, release, shrink };
+}
+
+/* ---- The preview in the window of a part's color ----
+   A piece of a strip with every part on it, larger than in a note, so the
+   thin bars show their color. It is painted and styled like the real one,
+   under a class of its own, so its CSS reaches no real strip. */
+const MINIMAP_PREVIEW_CLASS = "interface-tweaks-preview-minimap";
+const MINIMAP_PREVIEW_ZOOM = 2;
+const MINIMAP_PREVIEW_TEXT = [
+  "---",
+  "title: Sample note",
+  "---",
+  "# A sample note",
+  "A paragraph long enough to fill more than one row of the strip, with the text cursor in it, so its line shows too.",
+  "```js",
+  "function addTax(price) {",
+  "  return price * 1.2;",
+  "}",
+  "```",
+  "> [!note] A callout",
+  "> Its text, with an edge on the left.",
+  `![[${MINIMAP_SAMPLE_FIGURE}]]`,
+  "A line of plain text under neither the frame nor the text cursor, so its color shows as it is.",
+].join("\n");
+// Lines of it, counted from 0
+const MINIMAP_PREVIEW_CURSOR_LINE = 4;
+const MINIMAP_PREVIEW_FRAME_LINES = { first: 3, last: 7 }; // the frame covers some lines of code, not all
+
+// drawPreview of a part (ColorWindow)
+function drawMinimapColorPreview(boxEl, plugin, part) {
+  const { settings } = plugin;
+  const parsed = parseMinimapSample(settings, MINIMAP_PREVIEW_TEXT);
+  const { rowStart, metrics } = parsed;
+  const stripHeight = minimapTotalPx(rowStart, metrics.rowPx);
+  const styleEl = boxEl.createEl("style");
+  const stripEl = boxEl.createDiv({ cls: MINIMAP_PREVIEW_CLASS });
+  Object.assign(stripEl.style, {
+    position: "relative",
+    width: "100%",
+    height: `${stripHeight}px`,
+    border: "none",
+    pointerEvents: "none",
+    zoom: MINIMAP_PREVIEW_ZOOM,
+  });
+  const canvasEl = stripEl.createEl("canvas");
+  canvasEl.style.imageRendering = "pixelated"; // the bars stay sharp when enlarged
+
+  const cover = (cls, firstLine, lastLine) => {
+    const el = stripEl.createDiv({ cls: cls.replace(MINIMAP_CLASS, MINIMAP_PREVIEW_CLASS) });
+    el.style.top = `${rowStart[firstLine] * metrics.rowPx}px`;
+    el.style.height = `${(rowStart[lastLine + 1] - rowStart[firstLine]) * metrics.rowPx}px`;
+  };
+  cover(MINIMAP_CURSOR_CLASS, MINIMAP_PREVIEW_CURSOR_LINE, MINIMAP_PREVIEW_CURSOR_LINE);
+  cover(MINIMAP_FRAME_CLASS, MINIMAP_PREVIEW_FRAME_LINES.first, MINIMAP_PREVIEW_FRAME_LINES.last);
+
+  const show = (color) => {
+    const minimapColors = { ...settings.minimapColors, [part.id]: color };
+    const css = CSS_NOTE_MINIMAP({ ...settings, minimapColors });
+    styleEl.textContent = css.replaceAll(MINIMAP_CLASS, MINIMAP_PREVIEW_CLASS);
+    // The canvas is larger than the strip, as in NoteMinimaps.draw
+    const canvasHeight = stripHeight + 2 * MINIMAP_PAINT_MARGIN_PX;
+    const state = { win: windowOf(stripEl), stripEl, canvasEl, parsed };
+    const colors = minimapCanvasColors(stripEl, minimapColors);
+    plugin.noteMinimaps.paint(state, stripEl.clientWidth, canvasHeight, -MINIMAP_PAINT_MARGIN_PX, colors);
+  };
+  return { show };
+}
 
 const GROUPS = [
   {
     name: "Minimap",
+    desc: "The strip beside each note: side, width, strength and figures.",
+    preview: { draw: drawMinimapSample, stays: true },
     items: [
       {
         key: "noteMinimap",
+        heading: "Strip",
         name: "Minimap for notes",
         short: "A map of the note beside it, with a frame over the part in view.",
         desc: [
@@ -996,6 +3345,16 @@ const GROUPS = [
               "The text keeps that much space free on that side, so nothing is hidden under the strip.",
             ],
           },
+          {
+            key: "minimapNewNotes",
+            name: "Notes start with the minimap",
+            options: { shown: "Shown", hidden: "Hidden" },
+            default: "shown",
+            desc: [
+              "What a note has until you show or hide its minimap yourself, with the button in the tab header or the command Toggle minimap.",
+              "A note you did that for keeps its own choice.",
+            ],
+          },
         ],
         sliders: [
           {
@@ -1007,6 +3366,38 @@ const GROUPS = [
             step: 5,
             default: 90,
             desc: ["How wide the strip is.", "The same width is kept free beside the text."],
+          },
+          {
+            key: "minimapRowHeight",
+            name: "Row height",
+            unit: "px",
+            ...MINIMAP_ROW_HEIGHT,
+            desc: [
+              "How tall one row of the strip is, with the gap under it.",
+              "Lower rows fit more of a long note on the strip at once.",
+            ],
+          },
+          {
+            key: "minimapRowChars",
+            name: "Characters per row",
+            unit: "characters",
+            ...MINIMAP_ROW_CHARS,
+            desc: [
+              "How much text one row stands for. A longer line continues on the next row.",
+              "The strip looks most like the note when this is close to the length of the note's own lines.",
+            ],
+          },
+          {
+            key: "minimapScrollSpeed",
+            name: "Scroll speed on the strip",
+            unit: "%",
+            ...MINIMAP_SCROLL_SPEED,
+            desc: [
+              "How far the mouse wheel moves the note while the pointer is on the strip.",
+              "At 100% it moves twice as far as over the note itself.",
+              "",
+              "The example plays half a step of the wheel while you change this.",
+            ],
           },
           // 100% = the first look (plain text at 0.45 alpha); 30% by default, subtler (2026-12-01)
           {
@@ -1054,6 +3445,8 @@ const GROUPS = [
               "",
               "When you stop scrolling, one more exact read puts the frame in place.",
               "Editing mode is not affected: there the top line is cheap to find.",
+              "",
+              "The example scrolls through its note once while you change this.",
             ],
           },
         ],
@@ -1061,6 +3454,7 @@ const GROUPS = [
       // An item of its own: the framework has no toggle under a toggle (subSettings)
       {
         key: "minimapFigures",
+        heading: "Embedded figures",
         name: "Figures in the minimap",
         short: "Each SVG figure of the note as a faint block with a colored edge.",
         desc: [
@@ -1082,15 +3476,65 @@ const GROUPS = [
             default: MINIMAP_BLOCK_OPACITY_PCT,
             desc: ["How strongly the edge is drawn; the block follows it, much fainter.", "The text opacity slider does not change them."],
           },
+          {
+            key: "minimapFigureHeight",
+            name: "Figure height",
+            unit: "rows",
+            ...MINIMAP_FIGURE_ROWS,
+            desc: ["How many rows of the strip a figure takes, whatever its size in the note."],
+          },
+        ],
+      },
+      {
+        key: "minimapHeadingLabel",
+        heading: "Pointer and scrolling",
+        name: "Heading name on hover",
+        short: "The heading under the pointer, named beside the strip.",
+        desc: [
+          "While the pointer is on the strip, a label beside it names the heading a click there leads to.",
+          "",
+          "Works while Minimap for notes is on.",
+        ],
+      },
+      {
+        key: "minimapSmoothScroll",
+        name: "Smooth frame",
+        short: "The frame glides to its new place instead of jumping there.",
+        desc: [
+          "On a fast scroll, the frame glides to its new place and size.",
+          "",
+          "Off:",
+          "The frame jumps straight there.",
+          "",
+          "Works while Minimap for notes is on.",
         ],
       },
     ],
   },
-  // A tab with no items: MinimapSettingTab draws its rows, since the framework has no color rows
-  { name: COLORS_GROUP, items: [] },
+  // A page with no items: MinimapSettingTab makes its rows, since the framework shows colors only under a toggle
+  {
+    name: COLORS_GROUP,
+    desc: "A color for each part of the minimap.",
+    preview: { draw: drawMinimapSample, isShown: (plugin) => plugin.settings.noteMinimap, stays: true },
+    items: [],
+  },
 ];
 
 const ITEMS = GROUPS.flatMap((group) => group.items);
+
+const MINIMAP_COLORS_KEY = "minimapColors";
+
+// The color of a part as a color setting of the framework (above GROUPS)
+const minimapColorSetting = (part) => ({
+  key: MINIMAP_COLORS_KEY,
+  part: part.id,
+  name: part.name,
+  short: part.short,
+  desc: part.desc ?? [part.short],
+  defaultColor: MINIMAP_DEFAULT_COLOR,
+  presets: minimapColorPresets(part),
+  drawPreview: (boxEl, plugin) => drawMinimapColorPreview(boxEl, plugin, part),
+});
 
 /* Default value of every settings key: a dropdown starts on its `default`
    option, a toggle is on unless its item says `default: false`, a slider,
@@ -1098,154 +3542,94 @@ const ITEMS = GROUPS.flatMap((group) => group.items);
 const DEFAULTS = Object.fromEntries([
   ...ITEMS.map((item) => [item.key, item.type === "dropdown" ? item.default : item.default !== false]),
   ...ITEMS.flatMap((item) => subSettings(item).map((sub) => [sub.key, sub.default])),
+  [DISABLED_COMMANDS_KEY, []],
 ]);
+
+// The settings the Colors page makes its rows from, for the settings-values block
+const OTHER_SETTINGS = {
+  [MINIMAP_COLORS_KEY]: MINIMAP_COLOR_PARTS.map((part) => {
+    const color = minimapColorSetting(part);
+    return { ...colorEntry(color), name: `${COLORS_GROUP}: ${part.name}` };
+  }),
+};
+
+const GROUPS_HEADING = "Settings"; // the title above the groups on the first settings page
+const REPO_URL = "https://github.com/tbularca/obsidian-md-minimap";
 
 const STYLE_ID_PREFIX = "obsidian-md-minimap-"; // id of a tweak's <style> = prefix + its key
 
-// The warning in the reset-all modal (ResetAllModal, settings-tab block)
+// What the reset-all window says above the list of changes (TweaksSettingTab.askResetAll)
 const RESET_ALL_TEXT =
-  "Every toggle, slider, dropdown and color of the minimap goes back to its default; notes whose minimap is hidden stay hidden. This cannot be undone.";
+  "Every toggle, slider, dropdown and color of the minimap goes back to its default; notes whose minimap you showed or hid yourself stay that way. The current settings are backed up first; Restore an earlier version brings them back.";
 
-/* The settings tab with the Colors tab (2026-12-26): one row per
-   part of the minimap (MINIMAP_COLOR_PARTS), with its color, a choice and,
-   when it is not on its default, a reset button. A search finds the rows
-   too. */
+/* The settings with the Colors page (2026-12-26): one row per part
+   of the minimap (MINIMAP_COLOR_PARTS), a color of the framework
+   (`colors`, above GROUPS). */
 class MinimapSettingTab extends TweaksSettingTab {
-  drawBody() {
-    this.colorDropdowns = new Map(); // part id -> the <select> of its row, as drawn now
-    super.drawBody();
-    if (!this.query.trim() && GROUPS[this.activeGroup].name === COLORS_GROUP) this.drawColors();
+  groupValue(group) {
+    if (group.name !== COLORS_GROUP) return super.groupValue(group);
+    const saved = this.plugin.settings.minimapColors;
+    const isChanged = (part) => colorParts(saved?.[part.id], minimapColorPresets(part)) !== null;
+    const countChanged = MINIMAP_COLOR_PARTS.filter(isChanged).length;
+    return countChanged === 0 ? "Default" : `${countChanged} changed`;
   }
 
-  drawSearchResults(query) {
-    const parts = this.colorParts().filter(({ name }) => `${COLORS_GROUP} ${name}`.toLowerCase().includes(query));
-    const othersFound = GROUPS.some((group) => group.items.some((item) => itemMatches(group, item, query)));
-    // With color rows alone found, the shared part would say that nothing matches
-    if (othersFound || parts.length === 0) super.drawSearchResults(query);
-    if (parts.length === 0) return;
-    new Setting(this.itemsEl).setName(COLORS_GROUP).setHeading();
-    for (const part of parts) this.addColorRow(part);
-  }
-
-  // The parts the strip shows with the settings as they are
-  colorParts() {
-    const { noteMinimap, minimapFigures } = this.plugin.settings;
-    return noteMinimap ? MINIMAP_COLOR_PARTS.filter((part) => minimapFigures || !part.figures) : [];
-  }
-
-  drawColors() {
-    const parts = this.colorParts();
-    if (parts.length === 0) {
-      this.itemsEl.createEl("p", { text: "Turn on Minimap for notes, in the Minimap tab, to change its colors." });
-      return;
-    }
-    const row = new Setting(this.itemsEl).setName("Reset all colors");
-    this.describeRow(row, "Every part below back to its default color.", [
-      "Each part of the minimap can have its own color. Changes show at once in every open note.",
-      "",
-      "The choices:",
-      "Default is the color the part has on its own.",
-      "Obsidian accent is the accent color set in Obsidian's Appearance settings.",
-      "Red to Gray are the theme's own colors, so they follow light and dark mode.",
-      "Custom... is a color you pick; it stays the same in light and dark mode.",
-      "",
-      "Opacity:",
-      "A color changes only the hue. How strongly a part is drawn stays with the sliders in the Minimap tab.",
-    ]);
-    row.addButton((button) => button.setButtonText("Reset all colors").onClick(() => this.setColors(undefined)));
-    for (const part of parts) this.addColorRow(part);
-  }
-
-  addColorRow(part) {
-    const choice = minimapColorChoice(this.plugin.settings.minimapColors, part.id);
-    const isCustom = choice !== null && MINIMAP_CUSTOM_COLOR.test(choice);
-    const row = new Setting(this.itemsEl).setName(part.name);
-    this.describeRow(row, part.short, part.desc ?? [part.short]);
-    if (isCustom) {
-      this.addPicker(row, part, choice);
-    } else {
-      this.addSwatch(row, part);
-    }
-    const presets = Object.entries(MINIMAP_COLOR_PRESETS).map(([id, preset]) => [id, preset.name]);
-    row.addDropdown((dropdown) => {
-      this.colorDropdowns.set(part.id, dropdown.selectEl);
-      dropdown
-        .addOptions({ default: "Default", ...Object.fromEntries(presets), custom: "Custom..." })
-        .setValue(isCustom ? "custom" : (choice ?? "default"))
-        .onChange((value) => {
-          const picked = value === "custom" ? this.currentHex(part) : value;
-          this.setColor(part, value === "default" ? null : picked);
-        });
-    });
-    if (choice === null) return;
-    row.addExtraButton((button) =>
-      button
-        .setIcon(RESET_ICON)
-        .setTooltip("Reset to default")
-        .onClick(() => this.setColor(part, null))
-    );
-  }
-
-  /* A color input. Obsidian's component reports a color only once the
-     picker closes ("change", 1.15.1 app.js); the element's own "input"
-     event reports it while it is dragged (MDN: input type="color"). */
-  addPicker(row, part, hex) {
-    row.addColorPicker((picker) => picker.setValue(hex).onChange((value) => this.pickColor(part, value)));
-    const inputEl = row.controlEl.querySelector('input[type="color"]');
-    inputEl?.addEventListener("input", () => this.pickColor(part, inputEl.value));
-  }
-
-  // A square in the part's color; its CSS has the theme's variables, so it follows the theme by itself
-  addSwatch(row, part) {
-    const { style } = row.controlEl.createDiv();
-    style.width = MINIMAP_SWATCH_SIZE;
-    style.height = MINIMAP_SWATCH_SIZE;
-    style.borderRadius = "var(--radius-s)";
-    style.border = "1px solid var(--background-modifier-border)";
-    style.backgroundColor = minimapColorCss(part, this.plugin.settings.minimapColors);
-  }
-
-  // The color a part has now as "#rrggbb", where its color picker starts: painted on one pixel and read back
-  currentHex(part) {
-    const { containerEl, plugin } = this;
-    const style = windowOf(containerEl).getComputedStyle(containerEl);
-    const readVariable = (name) => style.getPropertyValue(name).trim();
-    const canvasEl = document.createElement("canvas");
-    canvasEl.width = 1;
-    canvasEl.height = 1;
-    const context = canvasEl.getContext("2d");
-    if (!context) return MINIMAP_PICKER_START;
-    context.fillStyle = MINIMAP_PICKER_START; // stays when the browser cannot read the color
-    context.fillStyle = minimapCanvasColor(part, plugin.settings.minimapColors, readVariable);
-    context.fillRect(0, 0, 1, 1);
-    const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
-    return `#${[red, green, blue].map((level) => level.toString(16).padStart(2, "0")).join("")}`;
-  }
-
-  // While a picker is dragged: the strips follow (one paint per frame), data.json is written once it rests
-  pickColor(part, hex) {
+  groupBoxes(group) {
+    if (group.name !== COLORS_GROUP) return super.groupBoxes(group);
     const { settings } = this.plugin;
-    settings.minimapColors = minimapColorsWith(settings.minimapColors, part.id, hex);
-    this.plugin.applyColors();
-    this.saveSliderSoon();
+    return [
+      {
+        type: "group",
+        id: "colors-off",
+        visible: () => !settings.noteMinimap,
+        items: [{ name: "The minimap is off", desc: "Turn on Minimap for notes, on the Minimap page, to change its colors." }],
+      },
+      { type: "group", id: "colors-reset", heading: "All parts", visible: () => settings.noteMinimap, items: [this.resetColorsRow()] },
+      {
+        type: "group",
+        id: "colors",
+        heading: "Single parts",
+        visible: () => settings.noteMinimap,
+        items: MINIMAP_COLOR_PARTS.map((part) => this.colorRow(part)),
+      },
+    ];
   }
 
-  setColor(part, choice) {
-    this.setColors(minimapColorsWith(this.plugin.settings.minimapColors, part.id, choice));
-    this.colorDropdowns.get(part.id)?.focus(); // the rows are new, so the keyboard would start from the top
+  resetColorsRow() {
+    const short = "Every part below back to its default color.";
+    return {
+      id: "reset-colors",
+      name: "Reset all colors",
+      desc: short,
+      render: (row) => {
+        this.describeRow(row, short, [
+          "Each part of the minimap can have its own color. Changes show at once in every open note.",
+          "",
+          "The choices:",
+          "Default is the color the part has on its own.",
+          "Obsidian accent is the accent color set in Obsidian's Appearance settings.",
+          "Red to Gray are the theme's own colors, so they follow light and dark mode.",
+          "Custom is a color you pick or type; it stays the same in light and dark mode.",
+          "Separate light and dark colors gives each mode its own choice.",
+          "",
+          "Opacity:",
+          "How strongly a part is drawn is set by the sliders on the Minimap page. The strength of its color, 100% at first, lowers it further.",
+        ]);
+        row.addButton((button) => button.setButtonText("Reset all colors").onClick(() => this.resetColors()));
+      },
+    };
   }
 
-  // Set the saved colors, show them and draw the rows again
-  setColors(colors) {
-    const { settings } = this.plugin;
-    if (colors) {
-      settings.minimapColors = colors;
-    } else {
-      delete settings.minimapColors;
-    }
-    this.plugin.applyColors();
-    this.saveSliderSoon();
-    this.drawBody();
+  // A part's row, there only while the strip shows the part
+  colorRow(part) {
+    const color = minimapColorSetting(part);
+    const toggle = { key: part.figures ? "minimapFigures" : "noteMinimap" };
+    return this.subRow(toggle, color, (row) => this.drawColor(row, color));
+  }
+
+  async resetColors() {
+    await this.setAndSave(MINIMAP_COLORS_KEY, undefined); // undefined: the key is left out of data.json
+    this.update();
   }
 }
 
@@ -1257,17 +3641,24 @@ function migrateOldSettings(data) {
   delete data.minimapReadingLightness;
 }
 
+/* Valid settings from raw saved data: data.json, an export or a backup.
+   Works on a copy and never throws; what cannot be used gets its default. */
+function settingsFrom(raw) {
+  const data = isPlainObject(raw) ? structuredClone(raw) : {};
+  migrateOldSettings(data);
+  if (!isPlainObject(data[MINIMAP_COLORS_KEY])) delete data[MINIMAP_COLORS_KEY];
+  return Object.assign(freshDefault(DEFAULTS), withRightTypes(data));
+}
+
 module.exports = class MarkdownMinimap extends Plugin {
   // Start: load the settings, then set up every tweak
   async onload() {
-    const data = (await this.loadData()) || {};
-    migrateOldSettings(data);
-    this.settings = Object.assign({}, DEFAULTS, data);
+    this.setUpSettings(await this.loadData());
     this.styleEls = new Map(); // key -> <style>, only while the minimap is on
 
     this.applyCss();
+    this.addPaletteCommands(); // before the settings, which list the commands
     this.addSettingTab(new MinimapSettingTab(this.app, this));
-    this.addPaletteCommands();
     this.styledTooltips = new StyledTooltips(this); // the settings' info tooltips use it
     // Minimap for notes: one strip per note tab while on
     this.noteMinimaps = new NoteMinimaps(this);
@@ -1278,6 +3669,14 @@ module.exports = class MarkdownMinimap extends Plugin {
   }
 
   // ---- shared: plugin-settings ----
+  /* Take in the saved settings (raw: what loadData gave), with what follows
+     them: their backups and the commands. First in onload. */
+  setUpSettings(raw) {
+    this.settings = settingsFrom(raw);
+    this.backups = new SettingsBackups(this);
+    this.pluginCommands = new PluginCommands(this);
+  }
+
   // Add, refresh or remove the <style> element of every tweak that has CSS
   applyCss() {
     for (const item of ITEMS) {
@@ -1298,9 +3697,44 @@ module.exports = class MarkdownMinimap extends Plugin {
     }
   }
 
+  // Every save goes through here, so the backups see each change of the settings
+  async saveData(settings) {
+    this.backups.followSave(settings);
+    await super.saveData(settings);
+  }
+
   async save() {
     await this.saveData(this.settings);
+    if (this.isUnloaded) return; // turned off while the file was written: nothing may be set up again
+    this.pluginCommands.follow();
     this.apply();
+  }
+
+  /* Put other settings in place of all of them, for a reset, an import or a
+     restore (reason: a key of BACKUP_REASONS). The current ones are backed
+     up first; when that fails, this throws and nothing has changed. The
+     settings object is changed in place, not replaced, so any code that read
+     plugin.settings earlier sees the new values. The per-note flags
+     (NoteFlags) are not settings: the current ones stay. The errors are
+     sentences for the user. */
+  async replaceSettings(settings, reason) {
+    try {
+      await this.backups.add(reason);
+    } catch (error) {
+      console.error(`${this.manifest.name}: could not back up the settings`, error);
+      throw new Error(`nothing was changed, because the current settings could not be backed up (${error.message}).`);
+    }
+    const current = this.settings;
+    const noteState = current[NOTE_STATE_KEY];
+    for (const key of Object.keys(current)) delete current[key];
+    Object.assign(current, freshDefault(settings));
+    if (noteState !== undefined) current[NOTE_STATE_KEY] = noteState;
+    await this.save();
+    // Obsidian's saveData does not report a failed write (1.16.2 app.js: writeJson), so read it back
+    const saved = settingsCopy((await this.loadData()) ?? {});
+    if (!isSameValue(saved, settingsCopy(current))) {
+      throw new Error("the settings were changed, but could not be saved: a restart brings the old ones back.");
+    }
   }
   // ---- end shared: plugin-settings ----
 
@@ -1312,19 +3746,12 @@ module.exports = class MarkdownMinimap extends Plugin {
     if (this.noteMinimaps) this.noteMinimaps.setEnabled(this.settings.noteMinimap);
   }
 
-  // Show changed colors at once; the settings are saved apart (MinimapSettingTab)
-  applyColors() {
-    if (!this.noteMinimaps?.enabled) return;
-    this.applyCss(); // the frame and the text cursor
-    this.noteMinimaps.refreshColors();
-  }
-
   /* Command palette entry for the header button (2026-12-02), so it
      can get a hotkey ("Markdown Minimap: Toggle minimap"; 1.15.1 app.js,
      addCommand). Listed only while the minimap is on and a note is active
      (checkCallback); does what the button does. */
   addPaletteCommands() {
-    this.addCommand({
+    this.pluginCommands.add("Shows or hides the minimap of the active note.", {
       id: "toggle-minimap",
       name: "Toggle minimap",
       checkCallback: (checking) => {
@@ -1352,13 +3779,13 @@ module.exports = class MarkdownMinimap extends Plugin {
    and in Reading view, like the minimap of a code editor but on
    the left by default, where a PDF tab has its thumbnails. It is drawn on a <canvas>
    from the note's text: each source line is a bar as long as the line,
-   wrapped onto more rows past MINIMAP_WRAP_CHARS the way the editor wraps a
-   long paragraph. Headings, code blocks, quotes and callouts, and the
+   wrapped onto more rows past the Characters per row slider's value the way
+   the editor wraps a long paragraph. Headings, code blocks, quotes and callouts, and the
    frontmatter get their own colour, from the theme's CSS variables or the
-   Colors tab of the settings (MINIMAP_COLOR_PARTS). The theme's colours
+   Colors page of the settings (MINIMAP_COLOR_PARTS). The theme's colours
    follow light and dark mode. A line that embeds an SVG figure
-   is a faint block MINIMAP_BLOCK_ROWS rows tall (the "Figures in the
-   minimap" toggle), then any other
+   is a faint block (the "Figures in the minimap" toggle, its rows set by
+   the Figure height slider), then any other
    text it has as bars. A frame
    (viewportMarkerLook)
    covers the lines on screen, from the top line to the bottom one
@@ -1373,7 +3800,8 @@ module.exports = class MarkdownMinimap extends Plugin {
    under the pointer to the middle of the tab; dragging the frame moves the
    note with it; the wheel over the strip scrolls the note. A label beside
    the strip names the heading above the line drawn under the pointer, the
-   place a click goes to (lineUnderPointer), and in editing mode a bar
+   place a click goes to (lineUnderPointer; the "Heading name on hover"
+   toggle), and in editing mode a bar
    marks the text cursor's line.
 
    Place: the strip sits in the view's container (.workspace-leaf-content,
@@ -1443,7 +3871,9 @@ module.exports = class MarkdownMinimap extends Plugin {
    PDF toggle gets, which app.css colours with --icon-color-active. Hiding
    is per note and saved (NoteFlags, 2026-12-02; was per tab while
    Obsidian ran): a hidden note shows no strip in any tab, after a restart
-   too; every other note shows it. */
+   too. Notes shown by hand are saved as well (2026-12-30), so both
+   keep their choice whatever the "Notes start with the minimap" setting
+   says for the others. */
 
 const MINIMAP_CLASS = "interface-tweaks-minimap"; // the strip, styled by CSS_NOTE_MINIMAP
 const MINIMAP_FRAME_CLASS = "interface-tweaks-minimap-frame";
@@ -1455,7 +3885,7 @@ const MINIMAP_DRAGGING_CLASS = "interface-tweaks-minimap-dragging"; // frame hel
 const MINIMAP_OPENING_CLASS = "interface-tweaks-minimap-opening"; // a new note: frame hidden until placed (openingStep)
 // px per line for a wheel that reports lines (deltaMode 1); a chosen value, one wheel line of text
 const MINIMAP_WHEEL_LINE_PX = 40;
-// Wheel over the strip moves the note this many times farther than over the note itself
+// Wheel over the strip moves the note this many times farther than over the note itself, at 100% scroll speed
 // (2026-12-09: "make scrolling on the minimap itself a bit faster"; was 1)
 const MINIMAP_WHEEL_SPEED = 2;
 // Time constant of the frame's glide (glideStep): 95% of the way in 210 ms (2026-12-02: was 50, smoother)
@@ -1473,10 +3903,6 @@ const MINIMAP_ICON = "lucide-layout-list"; // the PDF toolbar's sidebar toggle i
 const MINIMAP_BUTTON_TITLE = "Show or hide the minimap";
 const MINIMAP_ACTIVE_CLASS = "is-active"; // app.css: .clickable-icon.is-active gets the active icon colour
 const MINIMAP_MODE_ATTRIBUTE = "data-mode"; // set by MarkdownView.setMode (see above)
-const MINIMAP_ROW_PX = 3; // height of one row of the strip (CSS px)
-const MINIMAP_BAR_PX = 2; // height of a text bar in its row; the rest is the gap to the next row
-const MINIMAP_WRAP_CHARS = 90; // characters per row; a longer line wraps onto more rows
-const MINIMAP_MAX_INDENT = 45; // indent cap in characters, so a deeply indented line keeps room for its text
 const MINIMAP_TAB_CHARS = 4; // a tab in the indent counts as this many characters
 const MINIMAP_PAD_PX = 4; // free space left and right of the bars
 const MINIMAP_EDGE_PX = 2; // the accent edge left of quote and callout lines
@@ -1494,22 +3920,19 @@ const MINIMAP_TOP_QUOTE = /^>/; // a top-level quote line (no indent), where a f
 const MINIMAP_CALLOUT_START = /^>\s*\[![^\]]+\]([+-])/;
 const MINIMAP_FRONTMATTER_FENCE = /^---\s*$/; // first and last line of the frontmatter
 
-/* How each kind of line is drawn: its opacity and its bar height; its
-   colour is the one of the part with its name (MINIMAP_COLOR_PARTS).
+/* How each kind of line is drawn: its opacity, and fillsRow when its bar
+   takes the whole row instead of leaving a gap under it; its colour is the one of the part with its name (MINIMAP_COLOR_PARTS).
    Plain text is fainter, so headings, code and callouts stand out; a
    heading's bar fills its whole row, like bold text.
    These opacities are the look at 100% of the text opacity slider, which
    scales them all (2026-12-01: default 30%, a subtler strip). */
 const MINIMAP_LINE_LOOK = {
-  text: { alpha: 0.45, bar: MINIMAP_BAR_PX },
-  heading: { alpha: 1, bar: MINIMAP_ROW_PX },
-  code: { alpha: 0.45, bar: MINIMAP_BAR_PX },
-  quote: { alpha: 0.7, bar: MINIMAP_BAR_PX },
-  frontmatter: { alpha: 0.6, bar: MINIMAP_BAR_PX },
+  text: { alpha: 0.45 },
+  heading: { alpha: 1, fillsRow: true },
+  code: { alpha: 0.45 },
+  quote: { alpha: 0.7 },
+  frontmatter: { alpha: 0.6 },
 };
-// The blocks of figures (their colours and opacity: MINIMAP_BLOCK_COLOR)
-const MINIMAP_BLOCK_ROWS = 7; // 21 px (2026-12-26: about 6 to 8 rows)
-const MINIMAP_BLOCK_GAP_PX = 1; // free space under a block, as under a text bar
 const MINIMAP_FIGURE_FILE = /\.svg$/i; // .drawio.svg too
 const MINIMAP_WIKI_EMBED = /\[\[([^\[\]]+)\]\]/; // [[target|title]]
 // [title](target "tooltip"): the target in <...>, or with no space and only balanced parentheses
@@ -1827,8 +4250,9 @@ function minimapKinds(sources, scanned) {
    and text of every heading, in order, for the hover label. callouts: the
    collapsible callouts, { start, end, fold } (header and last line, "+" or
    "-"). commentLines: the lines of %% comments, which Reading view does
-   not show. embedLines: minimapEmbedLines, empty without withFigures. */
-function parseMinimap(text, withFigures = false) {
+   not show. embedLines: minimapEmbedLines, empty without withFigures.
+   metrics: the sizes given (minimapMetrics), kept with the lines. */
+function parseMinimap(text, metrics, withFigures = false) {
   /* Reading view gives a file's text with its own line endings, the editor
      with \n. CodeMirror and Obsidian's parser both count \r\n, \n and a
      lone \r as one line break (1.15.1 app.js), so the line numbers agree. */
@@ -1839,9 +4263,9 @@ function parseMinimap(text, withFigures = false) {
   const headings = [];
   const lines = sources.map((source, index) => {
     const leading = source.match(/^[ \t]*/)[0];
-    const indent = Math.min(leading.replace(/\t/g, " ".repeat(MINIMAP_TAB_CHARS)).length, MINIMAP_MAX_INDENT);
+    const indent = Math.min(leading.replace(/\t/g, " ".repeat(MINIMAP_TAB_CHARS)).length, metrics.maxIndent);
     const length = source.trim().length;
-    const rows = Math.max(1, Math.ceil(length / (MINIMAP_WRAP_CHARS - indent)));
+    const rows = Math.max(1, Math.ceil(length / (metrics.rowChars - indent)));
     rowStart.push(rowStart[index] + rows);
     if (kinds[index] === "heading") headings.push({ line: index, text: source.replace(MINIMAP_HEADING_MARKS, "") });
     const line = { kind: kinds[index], indent, length, rows };
@@ -1854,6 +4278,7 @@ function parseMinimap(text, withFigures = false) {
     callouts: minimapCallouts(sources, kinds),
     commentLines: scanned.flatMap(({ isComment }, index) => (isComment ? [index] : [])),
     embedLines: withFigures ? minimapEmbedLines(sources, scanned) : [],
+    metrics,
   };
 }
 
@@ -1987,17 +4412,18 @@ function minimapEmbedLines(sources, scanned) {
    whose file exists (its linkpath is in foundPaths, a Set) gets
    figureCount, and figureRows, the rows they take at its top; its
    length and the rows after them count only its other text. A line with no
-   file found stays as it is, and lines is not changed. */
-function minimapLinesWithFigures(lines, embedLines, foundPaths) {
+   file found stays as it is, and lines is not changed. metrics: those the
+   lines were parsed with. */
+function minimapLinesWithFigures(lines, embedLines, foundPaths, metrics) {
   const placed = [...lines];
   for (const { line, text, embeds, isFollowed } of embedLines) {
     const found = embeds.filter(({ linkpath }) => foundPaths.has(linkpath));
     if (found.length === 0) continue;
     const otherText = found.reduce((rest, { source }) => rest.replace(source, ""), text);
     const length = otherText.trim().length;
-    const textRows = Math.ceil(length / (MINIMAP_WRAP_CHARS - lines[line].indent));
+    const textRows = Math.ceil(length / (metrics.rowChars - lines[line].indent));
     // The blank row a paragraph has after it, when the note has none there (a caption, more text)
-    const figureRows = MINIMAP_BLOCK_ROWS + (isFollowed || textRows > 0 ? 1 : 0);
+    const figureRows = metrics.blockRows + (isFollowed || textRows > 0 ? 1 : 0);
     placed[line] = { ...lines[line], length, rows: figureRows + textRows, figureRows, figureCount: found.length };
   }
   return placed;
@@ -2038,19 +4464,20 @@ function lineAtRow(rowStart, row) {
   return span > 0 ? low + (clamped - rowStart[low]) / span : low;
 }
 
-const minimapTotalPx = (rowStart) => rowStart[rowStart.length - 1] * MINIMAP_ROW_PX;
+// The functions below turn rows into CSS px and back: rowPx is the height of a row (minimapMetrics)
+const minimapTotalPx = (rowStart, rowPx) => rowStart[rowStart.length - 1] * rowPx;
 
 /* The frame's height (CSS px): the strip rows of the lines on screen, from
    line viewTop to line viewBottom, at least MINIMAP_FRAME_MIN_PX and at
    most the strip. 2026-12-02: it follows what the screen shows (a
-   figure is MINIMAP_BLOCK_ROWS rows, or one with figures off, a page of
+   figure is a few rows, or one with figures off, a page of
    text many), as the owner preferred; a hidden line takes 0 rows (applyLayout), so a collapsed callout or a fold does
    not stretch it; and it glides to a new height (draw), so a size change
    never pops. (A constant height, the share of the note the tab shows,
    was tried the same day and dropped: collapsed callouts and content that
    changed height made it cover lines not on screen.) */
-function minimapFrameHeight(rowStart, viewTop, viewBottom, stripHeight) {
-  const height = (rowAtLine(rowStart, viewBottom) - rowAtLine(rowStart, viewTop)) * MINIMAP_ROW_PX;
+function minimapFrameHeight(rowStart, viewTop, viewBottom, stripHeight, rowPx) {
+  const height = (rowAtLine(rowStart, viewBottom) - rowAtLine(rowStart, viewTop)) * rowPx;
   return Math.min(Math.max(height, MINIMAP_FRAME_MIN_PX), stripHeight);
 }
 
@@ -2062,13 +4489,13 @@ function minimapFrameHeight(rowStart, viewTop, viewBottom, stripHeight) {
    fraction * (min(strip, content) - frame). Near the note's end the visible
    lines may take fewer rows than the frame: its top is then held inside
    the strip. */
-function minimapGeometry(rowStart, viewTop, frameHeight, stripHeight) {
-  return minimapGeometryAt(rowStart, rowAtLine(rowStart, viewTop) * MINIMAP_ROW_PX, frameHeight, stripHeight);
+function minimapGeometry(rowStart, viewTop, frameHeight, stripHeight, rowPx) {
+  return minimapGeometryAt(rowStart, rowAtLine(rowStart, viewTop) * rowPx, frameHeight, stripHeight, rowPx);
 }
 
 // The same, from the frame's top in the strip's content (CSS px from its first row), as the glide gives it
-function minimapGeometryAt(rowStart, contentTop, frameHeight, stripHeight) {
-  const totalPx = minimapTotalPx(rowStart);
+function minimapGeometryAt(rowStart, contentTop, frameHeight, stripHeight, rowPx) {
+  const totalPx = minimapTotalPx(rowStart, rowPx);
   const overflow = Math.max(totalPx - stripHeight, 0);
   const travel = totalPx - frameHeight;
   /* Exact, not whole px: the frame's top is taken from it, and a rounded
@@ -2111,13 +4538,13 @@ function glideStep(current, target, elapsedMs) {
 
 /* Dragging: the line the frame's top must show for the frame to sit at
    frameTop on the strip; the inverse of minimapGeometry. */
-function lineForFrameTop(rowStart, frameTop, frameHeight, stripHeight) {
-  const totalPx = minimapTotalPx(rowStart);
+function lineForFrameTop(rowStart, frameTop, frameHeight, stripHeight, rowPx) {
+  const totalPx = minimapTotalPx(rowStart, rowPx);
   const travel = totalPx - frameHeight;
   const stripTravel = Math.min(stripHeight, totalPx) - frameHeight;
   if (travel <= 0 || stripTravel <= 0) return 0;
   const fraction = clamp(frameTop / stripTravel, 0, 1);
-  return lineAtRow(rowStart, (fraction * travel) / MINIMAP_ROW_PX);
+  return lineAtRow(rowStart, (fraction * travel) / rowPx);
 }
 
 /* Dragging: the strip's offset and the frame's place while the pointer
@@ -2127,8 +4554,8 @@ function lineForFrameTop(rowStart, frameTop, frameHeight, stripHeight) {
    note's scroll, so the frame follows the pointer exactly. Measured from the
    note, it would lag a frame behind and wobble where CodeMirror estimates
    the height of lines it has not rendered yet. Null when nothing can move. */
-function dragGeometry(rowStart, frameTop, frameHeight, stripHeight) {
-  const totalPx = minimapTotalPx(rowStart);
+function dragGeometry(rowStart, frameTop, frameHeight, stripHeight, rowPx) {
+  const totalPx = minimapTotalPx(rowStart, rowPx);
   const stripTravel = Math.min(stripHeight, totalPx) - frameHeight;
   if (stripTravel <= 0) return null;
   const fraction = clamp(frameTop / stripTravel, 0, 1);
@@ -2141,8 +4568,8 @@ function dragGeometry(rowStart, frameTop, frameHeight, stripHeight) {
    names the heading above it, and a press off the frame scrolls the note
    to put it mid-tab, so the label, the bars under the pointer and the
    click agree (2026-12-06, ticket #95). */
-function lineUnderPointer(rowStart, y, offset) {
-  return lineAtRow(rowStart, (y + offset) / MINIMAP_ROW_PX);
+function lineUnderPointer(rowStart, y, offset, rowPx) {
+  return lineAtRow(rowStart, (y + offset) / rowPx);
 }
 
 // A height in the editor's document (px from its first line) -> a fractional source line
@@ -2245,13 +4672,16 @@ function trackedLinesPerPx(previous, line, scrollTop) {
    as long as the characters in that row. The bars start under the line's
    figures, if any, which paintBlocks draws. opacity (0 to 1, the text
    opacity slider) scales every alpha of MINIMAP_LINE_LOOK, the band and
-   the edge alike. colors: NoteMinimaps.partColors. */
-function paintMinimapLine(context, line, top, width, charPx, colors, opacity) {
-  const height = line.rows * MINIMAP_ROW_PX;
+   the edge alike. colors: NoteMinimaps.partColors; metrics: those the
+   line was parsed with. */
+function paintMinimapLine(context, line, top, width, charPx, colors, opacity, metrics) {
+  const { rowPx, barPx, rowChars } = metrics;
+  const height = line.rows * rowPx;
   context.globalAlpha = opacity;
   if (line.kind === "code") {
     context.fillStyle = colors.codeBand;
-    context.fillRect(0, top, width, height);
+    // As wide as a callout, from its edge to where full bars end (2026-12-30: it stuck out past them)
+    context.fillRect(0, top, width - MINIMAP_PAD_PX, height);
   }
   if (line.kind === "quote" || line.inQuote) {
     context.fillStyle = colors.quote;
@@ -2263,11 +4693,12 @@ function paintMinimapLine(context, line, top, width, charPx, colors, opacity) {
     context.globalAlpha = look.alpha * opacity;
     context.fillStyle = colors[line.kind];
     const left = MINIMAP_PAD_PX + line.indent * charPx;
-    const charsPerRow = MINIMAP_WRAP_CHARS - line.indent;
+    const charsPerRow = rowChars - line.indent;
+    const barHeight = look.fillsRow ? rowPx : barPx;
     const figureRows = line.figureRows ?? 0;
     for (let row = 0; row < line.rows - figureRows; row++) {
       const chars = Math.min(line.length - row * charsPerRow, charsPerRow);
-      context.fillRect(left, top + (figureRows + row) * MINIMAP_ROW_PX, chars * charPx, look.bar);
+      context.fillRect(left, top + (figureRows + row) * rowPx, chars * charPx, barHeight);
     }
   }
   context.globalAlpha = 1;
@@ -2280,8 +4711,10 @@ class NoteMinimaps {
     this.enabled = false; // the settings toggle, set by setEnabled()
     // view -> its strip, button, listeners and parsed lines (see follow()): the note tabs being followed
     this.followed = new Map();
-    // Notes whose strip the header button hid, saved; a renamed one stays hidden
+    this.metrics = minimapMetrics(plugin.settings); // computed again when the settings change (setEnabled)
+    // Notes whose strip the header button hid or showed, saved; a renamed one keeps its choice (isHidden)
     this.hiddenNotes = new NoteFlags(plugin, "minimapHidden", () => this.refreshVisibility());
+    this.shownNotes = new NoteFlags(plugin, "minimapShown", () => this.refreshVisibility());
     // Tabs to draw on the next frame of their window; the flag: repaint the canvas too, not only the frame
     this.frames = new WindowFrames((view, repaint) => this.draw(view, repaint));
     this.textChangedViews = new Set(); // tabs whose text is read again when the timer fires
@@ -2393,12 +4826,21 @@ class NoteMinimaps {
       return;
     }
     this.colors = new WeakMap(); // the chosen colours may have changed (Reset all settings)
-    // The figures toggle changed: the tabs followed already are laid out again with or without them
-    if (this.watchFiles(this.plugin.settings.minimapFigures)) {
+    // The figures toggle or a size changed: the tabs followed already are laid out again
+    const figuresChanged = this.watchFiles(this.plugin.settings.minimapFigures);
+    const metricsChanged = this.updateMetrics();
+    if (figuresChanged || metricsChanged) {
       for (const state of this.followed.values()) this.parseText(state);
     }
     this.refresh();
     for (const state of this.followed.values()) this.applyVisibility(state);
+  }
+
+  // Compute the strip's sizes from the settings; returns whether one of them changed
+  updateMetrics() {
+    const last = this.metrics;
+    this.metrics = minimapMetrics(this.plugin.settings);
+    return Object.keys(last).some((name) => last[name] !== this.metrics[name]);
   }
 
   // Follow the note tabs open now, drop the ones that closed, read the text of a tab showing another note
@@ -2554,7 +4996,10 @@ class NoteMinimaps {
   toggleView(view) {
     const path = view.file?.path;
     if (!path) return;
-    this.hiddenNotes.toggle(path);
+    // In one list at a time: out of the one of the choice before, into the one of this choice
+    const [chosen, other] = this.isHidden(view) ? [this.shownNotes, this.hiddenNotes] : [this.hiddenNotes, this.shownNotes];
+    if (other.has(path)) other.toggle(path);
+    if (!chosen.has(path)) chosen.toggle(path);
     this.refreshVisibility();
   }
 
@@ -2562,9 +5007,11 @@ class NoteMinimaps {
     for (const state of this.followed.values()) this.applyVisibility(state);
   }
 
-  // True when the tab's note is one whose strip was hidden
+  // Whether the tab's note has its strip hidden: by hand, or by the setting for notes never shown or hidden by hand
   isHidden(view) {
-    return !!view.file && this.hiddenNotes.has(view.file.path);
+    const path = view.file?.path;
+    if (this.hiddenNotes.has(path)) return true;
+    return this.plugin.settings.minimapNewNotes === "hidden" && !this.shownNotes.has(path);
   }
 
   // Show the strip and reserve its width, or hide it and give the width back; the button follows
@@ -2636,7 +5083,7 @@ class NoteMinimaps {
 
   // Parse state.text and lay the strip out with its figures and hidden lines; the caller asks for the paint
   parseText(state) {
-    state.parsed = parseMinimap(state.text, this.plugin.settings.minimapFigures);
+    state.parsed = parseMinimap(state.text, this.metrics, this.plugin.settings.minimapFigures);
     state.textLines = state.parsed.lines;
     state.foundFigures = "";
     this.placeFigures(state);
@@ -2658,7 +5105,8 @@ class NoteMinimaps {
     const foundFigures = [...foundPaths].join("|");
     if (foundFigures === state.foundFigures) return false;
     state.foundFigures = foundFigures;
-    state.parsed.lines = minimapLinesWithFigures(state.textLines, state.parsed.embedLines, foundPaths);
+    const { embedLines, metrics } = state.parsed;
+    state.parsed.lines = minimapLinesWithFigures(state.textLines, embedLines, foundPaths, metrics);
     state.parsed.rowStart = minimapRowStart(state.parsed.lines, new Set());
     return true;
   }
@@ -3001,11 +5449,12 @@ class NoteMinimaps {
     const opening = state.opening !== null; // a new note: exact reads, and the frame snaps (openingStep)
     const viewport = this.viewportOf(state, mode, repaint || opening);
     const { rowStart } = state.parsed;
+    const { rowPx } = state.parsed.metrics;
     const hasView = viewport !== null;
     // While dragging, the frame sits where the pointer holds it (see dragGeometry)
-    const dragged = state.drag && hasView ? dragGeometry(rowStart, state.drag.frameTop, state.drag.height, height) : null;
-    const targetTop = rowAtLine(rowStart, viewport?.top ?? 0) * MINIMAP_ROW_PX;
-    const targetHeight = minimapFrameHeight(rowStart, viewport?.top ?? 0, viewport?.bottom ?? 0, height);
+    const dragged = state.drag && hasView ? dragGeometry(rowStart, state.drag.frameTop, state.drag.height, height, rowPx) : null;
+    const targetTop = rowAtLine(rowStart, viewport?.top ?? 0) * rowPx;
+    const targetHeight = minimapFrameHeight(rowStart, viewport?.top ?? 0, viewport?.bottom ?? 0, height, rowPx);
     const modeChanged = mode !== state.glideMode;
     /* A new text or size, or a mode switch, moves the canvas at once, so
        the frame snaps with it: top and height, and without its CSS
@@ -3016,17 +5465,18 @@ class NoteMinimaps {
        that height (minimapGeometryAt), so the lines kept moving after the
        resize stopped. */
     const snap = repaint || modeChanged;
+    const jumps = snap || opening || !this.plugin.settings.minimapSmoothScroll;
     this.glide(state, targetTop, targetHeight, {
       /* The top also jumps during a drag; both while a new note opens, so
          it shows with its own size, not the last note's growing into it */
-      jumpTop: snap || !!dragged || opening,
-      jumpHeight: snap || opening,
+      jumpTop: jumps || !!dragged,
+      jumpHeight: jumps,
       holdHeight: !!dragged, // under the pointer the frame keeps the size it was grabbed with
     });
     state.glideMode = mode;
     // The glide goes on from where the pointer left the frame, so a release does not move it
     if (dragged) state.shownTop = dragged.top + dragged.offset;
-    const measured = minimapGeometryAt(rowStart, state.shownTop, state.frameHeight, height);
+    const measured = minimapGeometryAt(rowStart, state.shownTop, state.frameHeight, height, rowPx);
     const geometry = dragged ?? measured;
     state.geometry = hasView ? geometry : null;
     /* Each style written only when it changed: a write, even of the same
@@ -3165,7 +5615,7 @@ class NoteMinimaps {
      editor's (it is read again MINIMAP_TEXT_DELAY_MS after typing stops). */
   placeCursor(state, mode, offset) {
     const { cursorEl, cm } = state;
-    const { rowStart } = state.parsed;
+    const { rowStart, metrics } = state.parsed;
     const line = mode === "source" ? cm.state.doc.lineAt(cm.state.selection.main.head).number - 1 : -1;
     if (line < 0 || line >= rowStart.length - 1) {
       setStyle(cursorEl, "display", "none");
@@ -3173,8 +5623,8 @@ class NoteMinimaps {
     }
     // Runs every frame of a scroll: each style written only when it changed (setStyle)
     setStyle(cursorEl, "display", "");
-    setStyle(cursorEl, "top", `${rowStart[line] * MINIMAP_ROW_PX - offset}px`);
-    setStyle(cursorEl, "height", `${(rowStart[line + 1] - rowStart[line]) * MINIMAP_ROW_PX}px`);
+    setStyle(cursorEl, "top", `${rowStart[line] * metrics.rowPx - offset}px`);
+    setStyle(cursorEl, "height", `${(rowStart[line + 1] - rowStart[line]) * metrics.rowPx}px`);
   }
 
   // The canvas is sized in device pixels, so it is sharp on a HiDPI screen (MDN: Window.devicePixelRatio)
@@ -3187,8 +5637,10 @@ class NoteMinimaps {
     return state.canvasEl.width !== Math.round(width * ratio) || state.canvasEl.height !== Math.round(height * ratio);
   }
 
-  // Paint the strip's content from offset px down, height px tall (offset may be below 0: blank above the first row)
-  paint(state, width, height, offset) {
+  /* Paint the strip's content from offset px down, height px tall (offset may
+     be below 0: blank above the first row). previewColors: used instead of
+     the ones partColors gives */
+  paint(state, width, height, offset, previewColors = null) {
     const { canvasEl } = state;
     const ratio = this.pixelRatio(state);
     // Setting a size clears the canvas and its transform, so only when it changed
@@ -3199,28 +5651,29 @@ class NoteMinimaps {
     context.setTransform(ratio, 0, 0, ratio, 0, 0); // draw in CSS px
     context.clearRect(0, 0, width, height);
 
-    const colors = this.partColors(state);
+    const colors = previewColors ?? this.partColors(state);
     const opacity = this.plugin.settings.minimapTextOpacity / 100;
-    const charPx = (width - 2 * MINIMAP_PAD_PX) / MINIMAP_WRAP_CHARS;
-    const { lines, rowStart } = state.parsed;
-    const bottomRow = (offset + height) / MINIMAP_ROW_PX;
+    const { lines, rowStart, metrics } = state.parsed;
+    const charPx = (width - 2 * MINIMAP_PAD_PX) / metrics.rowChars;
+    const bottomRow = (offset + height) / metrics.rowPx;
     // Only the lines on the strip: from the one at its top edge to the last one starting above its bottom
-    const firstLine = Math.floor(lineAtRow(rowStart, offset / MINIMAP_ROW_PX));
+    const firstLine = Math.floor(lineAtRow(rowStart, offset / metrics.rowPx));
     for (let index = firstLine; index < lines.length && rowStart[index] < bottomRow; index++) {
       if (rowStart[index + 1] === rowStart[index]) continue; // a hidden line (applyLayout) has no rows to draw
-      const top = rowStart[index] * MINIMAP_ROW_PX - offset;
-      paintMinimapLine(context, lines[index], top, width, charPx, colors, opacity);
-      if (lines[index].figureCount) this.paintBlocks(context, lines[index], { top, width, charPx, ratio, colors });
+      const top = rowStart[index] * metrics.rowPx - offset;
+      paintMinimapLine(context, lines[index], top, width, charPx, colors, opacity, metrics);
+      if (lines[index].figureCount) this.paintBlocks(context, lines[index], { top, width, charPx, ratio, colors, metrics });
     }
   }
 
   /* Draw a line's figures: for each a flat block and, over its left side, an
      edge, on whole device px. place: the line's top, the strip's width and
-     the width of a character, in CSS px, the pixel ratio and the colours
-     (partColors). */
-  paintBlocks(context, line, { top, width, charPx, ratio, colors }) {
+     the width of a character, in CSS px, the pixel ratio, the colours
+     (partColors) and the metrics. */
+  paintBlocks(context, line, { top, width, charPx, ratio, colors, metrics }) {
     const left = MINIMAP_PAD_PX + line.indent * charPx;
-    const height = MINIMAP_BLOCK_ROWS * MINIMAP_ROW_PX - MINIMAP_BLOCK_GAP_PX;
+    const { rowPx, barPx, blockRows } = metrics;
+    const height = blockRows * rowPx - (rowPx - barPx); // the same gap under it as under a text bar
     const toDevicePx = (px) => Math.round(px * ratio) / ratio;
     const edgeOpacity = this.plugin.settings.minimapFigureOpacity / 100;
     for (const block of minimapBlockPlaces(line.figureCount, left, width - MINIMAP_PAD_PX - left)) {
@@ -3228,7 +5681,7 @@ class NoteMinimaps {
       context.fillStyle = colors.figureBlock;
       context.globalAlpha = edgeOpacity * MINIMAP_BLOCK_FILL_SHARE;
       context.fillRect(...box);
-      // A browser that cannot read the edge's color-mix ignores this and keeps the block's colour (MDN: fillStyle)
+      // An edge colour that could not be read ("") is ignored and keeps the block's colour (MDN: fillStyle)
       context.fillStyle = colors.figureEdge;
       context.globalAlpha = edgeOpacity;
       context.fillRect(box[0], box[1], toDevicePx(MINIMAP_EDGE_PX), box[3]);
@@ -3237,18 +5690,13 @@ class NoteMinimaps {
   }
 
   /* The colours of the canvas's parts in the tab's window, part id ->
-     colour, read once per theme or settings change (MDN:
-     getComputedStyle(el).getPropertyValue("--name")). A popout gets its
-     styles copied in as it opens (app.js), so a read with a colour still
-     missing is not kept: the next paint reads again. */
+     colour, read once per theme or settings change (minimapCanvasColors). A
+     popout gets its styles copied in as it opens (app.js), so a read with a
+     colour still missing is not kept: the next paint reads again. */
   partColors(state) {
     const cached = this.colors.get(state.win);
     if (cached) return cached;
-    const style = state.win.getComputedStyle(state.stripEl);
-    const readVariable = (name) => style.getPropertyValue(name).trim();
-    const saved = this.plugin.settings.minimapColors;
-    const parts = MINIMAP_COLOR_PARTS.filter((part) => !part.isElement);
-    const colors = Object.fromEntries(parts.map((part) => [part.id, minimapCanvasColor(part, saved, readVariable)]));
+    const colors = minimapCanvasColors(state.stripEl, this.plugin.settings.minimapColors);
     if (Object.values(colors).every((value) => value !== "")) this.colors.set(state.win, colors);
     return colors;
   }
@@ -3310,7 +5758,7 @@ class NoteMinimaps {
          goes below MINIMAP_FRAME_MIN_PX, and near the note's top
          lineAtRow clamps to the first line. */
       const topY = y - height / 2;
-      this.scrollToLine(state, lineUnderPointer(state.parsed.rowStart, topY, offset));
+      this.scrollToLine(state, lineUnderPointer(state.parsed.rowStart, topY, offset, state.parsed.metrics.rowPx));
       this.markChanged(state.view, false);
       return;
     }
@@ -3337,7 +5785,8 @@ class NoteMinimaps {
   dragTo(state, y) {
     const { drag } = state;
     drag.frameTop = y - drag.grab;
-    const line = lineForFrameTop(state.parsed.rowStart, drag.frameTop, drag.height, state.size?.height ?? 0);
+    const { rowStart, metrics } = state.parsed;
+    const line = lineForFrameTop(rowStart, drag.frameTop, drag.height, state.size?.height ?? 0, metrics.rowPx);
     this.scrollToLine(state, line);
     // A scroll already at the note's end fires no scroll event; the frame still follows the pointer
     this.markChanged(state.view, false);
@@ -3358,27 +5807,34 @@ class NoteMinimaps {
     this.hideLabel(state);
   }
 
-  /* The wheel over the strip scrolls the note, as over the note itself.
-     deltaMode says the unit of deltaY: px, lines or pages (MDN:
-     WheelEvent.deltaMode). Ctrl + wheel is left alone: it is the zoom
-     (Obsidian's own, or a plugin's). */
+  // The wheel over the strip scrolls the note, as over the note itself
   onWheel(state, event) {
     const mode = this.modeOf(state);
-    if (!mode || event.ctrlKey) return;
+    if (mode) this.scrollByWheel(this.scrollerOf(state, mode), event);
+  }
+
+  /* Scroll an element by a wheel event on its strip, as fast as the Scroll
+     speed slider says. deltaMode says the unit of deltaY: px, lines or
+     pages (MDN: WheelEvent.deltaMode). Ctrl + wheel is left alone: it is
+     the zoom (Obsidian's own, or a plugin's). */
+  scrollByWheel(scrollEl, event) {
+    if (event.ctrlKey) return;
     event.preventDefault();
-    const scrollEl = this.scrollerOf(state, mode);
     const unitPx = [1, MINIMAP_WHEEL_LINE_PX, scrollEl.clientHeight][event.deltaMode] ?? 1;
-    scrollEl.scrollTop += event.deltaY * unitPx * MINIMAP_WHEEL_SPEED;
+    const speedPct = minimapNumber(this.plugin.settings.minimapScrollSpeed, MINIMAP_SCROLL_SPEED);
+    scrollEl.scrollTop += event.deltaY * unitPx * MINIMAP_WHEEL_SPEED * (speedPct / 100);
   }
 
   /* The label beside the strip: the last heading at or above the line
      drawn under the pointer (lineUnderPointer), the line a click there
-     scrolls to, so a click's target is known before the click. Hidden above the first heading. Its top is
+     scrolls to, so a click's target is known before the click. Hidden above the first heading and
+     while the "Heading name on hover" toggle is off. Its top is
      the pointer's height; the CSS puts it beside the strip and centres it
      on that height. */
   showLabel(state, y) {
     const { labelEl, geometry, parsed } = state;
-    const line = lineUnderPointer(parsed.rowStart, y, geometry.offset);
+    if (!this.plugin.settings.minimapHeadingLabel) return; // one shown already was hidden with the toggle (applyVisibility)
+    const line = lineUnderPointer(parsed.rowStart, y, geometry.offset, parsed.metrics.rowPx);
     const text = headingAbove(parsed.headings, line);
     if (text === null) {
       this.hideLabel(state);
