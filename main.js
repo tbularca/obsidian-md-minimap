@@ -533,6 +533,7 @@ const SLIDER_SAVE_DELAY_MS = 300; // a dragged slider is saved once it rests thi
 const CSS_UNIT = /^(?:px|r?em|%)$/; // written right after the number; any other unit is a word
 
 // A slider's value with its unit: "28px", "6 letters"
+const SLIDER_VALUE_SELECTOR = ".slider-value"; // the text Obsidian prints beside a slider (1.16.2 app.css)
 const sliderText = ({ unit }, value) => `${value}${CSS_UNIT.test(unit) ? "" : " "}${unit}`;
 
 /* A color input on a row. Obsidian's component reports a color only once
@@ -1163,13 +1164,15 @@ class TweaksSettingTab extends PluginSettingTab {
           shortcutEl.style.alignSelf = "center";
           if (!isOn) shortcutEl.style.opacity = MISSING_PLUGIN_OPACITY;
         }
-        row.addExtraButton((button) =>
+        row.addExtraButton((button) => {
           button
             .setIcon("keyboard")
             .setTooltip(`Change the shortcut of ${command.name}`)
             .setDisabled(!isOn)
-            .onClick(() => pluginCommands.openHotkeys(id))
-        );
+            .onClick(() => pluginCommands.openHotkeys(id));
+          // setDisabled leaves it looking active; this attribute has the app's look (1.16.2 app.css)
+          if (!isOn) button.extraSettingsEl.setAttribute("aria-disabled", "true");
+        });
         row.addToggle((toggle) => {
           toggle.setValue(isOn).onChange((value) => this.switchCommand(id, value));
           toggle.toggleEl.setAttribute("aria-label", `${command.name}: in the command palette`);
@@ -1443,10 +1446,9 @@ class TweaksSettingTab extends PluginSettingTab {
      lines (see GROUPS). */
   describeRow(row, short, desc) {
     const full = descText(desc);
-    if (!full) return;
     const oneLine = shortText(short, desc);
-    row.setDesc(oneLine);
-    if (full === oneLine) return;
+    if (oneLine) row.setDesc(oneLine);
+    if (!full || full === oneLine) return;
     row.addExtraButton((button) => {
       button.setIcon(INFO_ICON).setTooltip(full, {
         delay: INFO_TOOLTIP_DELAY_MS,
@@ -1592,6 +1594,9 @@ class TweaksSettingTab extends PluginSettingTab {
           this.saveSliderSoon();
         })
     );
+    // Beside a long name "6 letters" would break into two lines
+    const valueEl = row.controlEl.querySelector(SLIDER_VALUE_SELECTOR);
+    if (valueEl) valueEl.style.whiteSpace = "nowrap";
   }
 
   /* setInstant(true) fires onChange on every step of a drag. Writing
@@ -2347,13 +2352,16 @@ function addModeBoxes(previewEl) {
    - presets: id -> { name, css }, offered in a dropdown;
    - hasStrength: false leaves the strength row out (a saved one is kept);
    - modeBoxes: from addModeBoxes, where each mode's colors are read;
-   - onChange(css): called with the CSS color after every change.
+   - onChange(css): called with the CSS color after every change;
+   - onValidity(isValid), optional: called when a text becomes no color, or
+     a color again.
    css and value give the choice at any time; value is null on the default. */
 class ColorSettings {
-  constructor(parentEl, { value, defaultColor, presets = {}, hasStrength = true, modeBoxes, onChange }) {
+  constructor(parentEl, { value, defaultColor, presets = {}, hasStrength = true, modeBoxes, onChange, onValidity }) {
     this.presets = presets;
     this.modeBoxes = modeBoxes;
     this.onChange = onChange;
+    this.onValidity = onValidity;
     this.defaultParts = colorParts(defaultColor, presets); // null: there is no default
     this.draft = colorParts(value, presets) ?? this.startParts();
     this.isSplit = this.draft.light !== this.draft.dark; // one color per mode
@@ -2393,8 +2401,8 @@ class ColorSettings {
     }
     this.fields = [
       this.addField(group, "base", "Color"),
-      this.addField(group, "light", "In light mode"),
-      this.addField(group, "dark", "In dark mode"),
+      this.addField(group, "light", "Light"),
+      this.addField(group, "dark", "Dark"),
     ];
     group.addSetting((row) =>
       row.setName("Separate light and dark colors").addToggle((toggle) => {
@@ -2460,6 +2468,13 @@ class ColorSettings {
     field.row.setErrorMessage(isValid ? null : INVALID_COLOR_TEXT);
     if (isValid) this.invalidFields.delete(field);
     else this.invalidFields.add(field);
+    this.onValidity?.(this.isValid);
+  }
+
+  // Put the cursor in the first field whose text is no color
+  focusInvalid() {
+    const [field] = this.invalidFields;
+    field?.textEl.focus();
   }
 
   useBaseInBothModes() {
@@ -2514,7 +2529,8 @@ class ColorSettings {
       const resolved = resolveCssColor(this.modeBoxes[part] ?? this.rowsEl, colorCss(color, this.presets));
       if (resolved) pickerEl.value = resolved.hex;
     }
-    this.defaultButton?.setDisabled(this.isDefault);
+    // Hidden with `visibility`, which keeps its place and takes it out of Tab's way
+    if (this.defaultButton) this.defaultButton.extraSettingsEl.style.visibility = this.isDefault ? "hidden" : "";
     // setValue calls onChange, which returns at once for the value it already has
     this.splitToggle.setValue(this.isSplit);
     this.strengthSlider?.setValue(this.draft.strength);
@@ -2548,7 +2564,12 @@ class ColorWindow extends Modal {
     const show = (css) => {
       for (const sample of this.samples) sample.show(css);
     };
-    const settings = new ColorSettings(settingsEl, { ...colorOptions, modeBoxes, onChange: show });
+    const settings = new ColorSettings(settingsEl, {
+      ...colorOptions,
+      modeBoxes,
+      onChange: show,
+      onValidity: (isValid) => blockSave(!isValid),
+    });
     show(settings.css);
 
     const remove = () => {
@@ -2556,11 +2577,11 @@ class ColorWindow extends Modal {
       onRemove();
     };
     const save = () => {
-      if (!settings.isValid) return; // the field says why
+      if (!settings.isValid) return settings.focusInvalid(); // the field says why
       this.close();
       onSave(settings.value);
     };
-    addDialogButtons(this, { removeText, onRemove: onRemove ? remove : null, onSave: save });
+    const { blockSave } = addDialogButtons(this, { removeText, onRemove: onRemove ? remove : null, onSave: save });
   }
 
   onClose() {
@@ -2582,8 +2603,9 @@ function addColorButton(row, app, options) {
     height: "var(--size-4-6)",
     padding: "0",
     border: "1px solid var(--background-modifier-border-hover)",
-    boxShadow: "none",
   });
+  // Not boxShadow: Obsidian draws the ring of a focused button with it (1.16.2 app.css)
+  for (const name of ["--input-shadow", "--input-shadow-hover"]) buttonEl.style.setProperty(name, "none");
   const paint = () => {
     buttonEl.style.background = colorCss(value, presets) ?? colorCss(defaultColor, presets) ?? "transparent";
   };
@@ -2596,13 +2618,20 @@ function addColorButton(row, app, options) {
   buttonEl.addEventListener("click", () => new ColorWindow(app, { ...options, value, onSave }).open());
 }
 
-// The button row: Cancel and Save, and on the left Remove, when there is something to remove
+/* The button row: Cancel and Save, and on the left Remove, when there is
+   something to remove. blockSave(isBlocked) dims Save; it still takes a
+   press, so onSave can point to what is wrong. */
 function addDialogButtons(modal, { removeText, onRemove, onSave }) {
   const buttonsEl = modal.modalEl.createDiv({ cls: "modal-button-container" }); // Obsidian's modal button row
-  const addButton = (text, cls, onClick) => buttonsEl.createEl("button", { text, cls }).addEventListener("click", onClick);
+  const addButton = (text, cls, onClick) => {
+    const buttonEl = buttonsEl.createEl("button", { text, cls });
+    buttonEl.addEventListener("click", onClick);
+    return buttonEl;
+  };
   if (onRemove) addButton(removeText, `${WARNING_BUTTON_CLASS} ${LEFT_BUTTON_CLASS}`, onRemove);
   addButton("Cancel", "mod-cancel", () => modal.close());
-  addButton("Save", ACCENT_BUTTON_CLASS, onSave);
+  const saveEl = addButton("Save", ACCENT_BUTTON_CLASS, onSave);
+  return { blockSave: (isBlocked) => saveEl.setAttribute("aria-disabled", String(isBlocked)) };
 }
 // ---- end shared: preview-dialog ----
 

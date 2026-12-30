@@ -86,7 +86,7 @@ The Colors page has one row for each part of the minimap. Its swatch opens a win
 
 - its default color;
 - Obsidian's accent or one of the theme's own colors (red, orange, yellow, green, cyan, blue, purple, pink, gray), which follow light and dark mode;
-- a custom color, picked or typed as any CSS color (`#d8cc96`, `teal`, `rgb(200, 120, 120)`).
+- a custom color, picked or typed as any CSS color (`#d8cc96`, `teal`, `rgb(200, 120, 120)`). While a typed color is not valid, Save is dimmed; pressing it takes you to the field, which says what is wrong.
 
 Separate light and dark colors gives each mode its own choice. Strength makes the color fainter: it multiplies with the opacity the part has from the sliders of the Minimap page, so 100% leaves that as it is. Reset all colors puts every part back to its default.
 
@@ -113,7 +113,7 @@ A reset arrow stands on a setting only while it differs from its default. The on
 
 ### Command
 
-The page Commands and shortcuts shows the shortcut of Toggle minimap, opens Obsidian's Hotkeys settings at it, and switches the command off and on. Off, it leaves the command palette and its shortcut does nothing; the button in the tab header still works.
+The page Commands and shortcuts shows the shortcut of Toggle minimap, opens Obsidian's Hotkeys settings at it, and switches the command off and on. Off, it leaves the command palette and its shortcut does nothing; the button in the tab header still works. While a command is off, the button to its hotkey is locked and dimmed.
 
 ## Backup
 
