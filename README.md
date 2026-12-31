@@ -38,7 +38,7 @@ Markdown Minimap is an Obsidian plugin. Each line of the note is a bar as long a
 
 ## Settings
 
-Settings > Markdown Minimap has two pages about the minimap, Minimap and Colors, and one for the command. At the top of each, a sample note with its strip follows the settings while you change them; scroll its text, or the wheel over its strip, and the frame moves along. A setting about movement plays a short move there when you change it. The sample stays in view, in a smaller version, while you scroll down the page.
+Settings > Markdown Minimap has two pages about the minimap, Minimap and Colors, and one for the command. At the top of each, a sample note with its strip follows the settings while you change them; scroll its text, or the wheel over its strip, and the frame moves along. A setting about movement plays a short move there when you change it. The sample stays in view, in a smaller version, while you scroll down the page. On a phone or tablet it scrolls away and then stays in that smaller version, without the steps between.
 
 <p align="center">
   <picture>

@@ -49,7 +49,7 @@
    the end of "description", and starts its message with it (2026-12-02): the minor number when the commit adds or changes a feature
    (1.0.0 -> 1.1.0), only the patch number when it holds fixes alone
    (1.1.0 -> 1.1.1). */
-const { Plugin, PluginSettingTab, Setting, MarkdownView, Notice, Modal, Component, MarkdownRenderer, SettingGroup, AbstractInputSuggest, setIcon } = require("obsidian");
+const { Plugin, PluginSettingTab, Setting, MarkdownView, Notice, Modal, Component, MarkdownRenderer, SettingGroup, AbstractInputSuggest, setIcon, Platform } = require("obsidian");
 /* Obsidian's own MathJax, for $...$ in the minimap's heading label
    (2026-12-06): renderMath(source, display) returns the rendered
    element and finishRenderMath() completes the render; both are in the
@@ -536,6 +536,21 @@ const CSS_UNIT = /^(?:px|r?em|%)$/; // written right after the number; any other
 const SLIDER_VALUE_SELECTOR = ".slider-value"; // the text Obsidian prints beside a slider (1.16.2 app.css)
 const sliderText = ({ unit }, value) => `${value}${CSS_UNIT.test(unit) ? "" : " "}${unit}`;
 
+/* A round thumb on a slider, on Android only (2026-12-31: "the marker
+   on the bars is too tall, make it a ball"). There Obsidian's own is a line
+   4 px wide and 44 px tall (1.16.2 app.css: .is-android); its track stays. */
+const ROUND_THUMB_PX = 26;
+
+function roundSliderThumb(sliderEl) {
+  if (!Platform.isAndroidApp) return;
+  sliderEl.setCssProps({
+    "--slider-thumb-width": `${ROUND_THUMB_PX}px`,
+    "--slider-thumb-height": `${ROUND_THUMB_PX}px`,
+    "--slider-thumb-radius": "50%",
+    "--slider-thumb-scale-active": "1.15",
+  });
+}
+
 /* A color input on a row. Obsidian's component reports a color only once
    the picker closes ("change", 1.15.1 app.js); the element's own "input"
    event reports it while it is dragged (MDN: input type="color"). */
@@ -600,6 +615,8 @@ const SMALL_EXAMPLE_GAP_PX = 4; // between the title bar and that box, where the
 const EXAMPLE_GLIDE_MS = 90; // in this time an example covers about two thirds of the way to its new size
 const EXAMPLE_FRAME_MAX_MS = 40; // a late frame counts as this long, so the glide does not jump
 const EXAMPLE_GLIDE_END = 0.004; // of the whole way: this near, it is there
+const MOBILE_FADE_MS = 150; // of an example that changes its size or is sent away, on a phone or tablet
+const MOBILE_SWITCH_BACK_PX = 12; // the small example gives way to the full one this much later than it came
 const STAYING_EXAMPLE = "data-staying-example"; // on the box of every example of the page that stays
 
 const EXAMPLE_ROOM = "data-example-room"; // on the empty element at the end of a page (addRoom)
@@ -637,6 +654,13 @@ const sizeBetween = (full, small, share) => full + (small - full) * share;
    A page that ends before its last example has its small size gets the
    missing room at its end, or the example would stop half way.
 
+   On a phone or tablet nothing is laid out again on the way (2026-12-31: "jumpy, jittery and laggy"): the page scrolls there without
+   waiting for this code, so a size set on every frame is always late. The
+   example scrolls away at its full size until only the height of the small
+   one is left in view, where it sticks; there the small one takes its place,
+   once, with a short fade. The next example slides over this one, and one
+   that is sent away fades out.
+
    shrinkSample(share) lays the sample out between its full size (0) and its
    small one (1); its height has to follow the share evenly. Called once the
    page is in the window; returns { update, release }: update after the
@@ -649,6 +673,7 @@ function keepInView(rowEl, shrinkSample) {
   const titleBarEl = pageEl.querySelector(".setting-page-titlebar");
   const headingEl = groupEl.querySelector(":scope > .setting-item-heading");
   const { win } = groupEl;
+  const { isMobile, isPhone } = Platform;
   const heightOf = (el) => el.getBoundingClientRect().height;
 
   let share = null; // as laid out now
@@ -674,6 +699,8 @@ function keepInView(rowEl, shrinkSample) {
     share = newShare;
     const isFull = share === 0;
     itemEl.style.padding = isFull ? "" : `${sizeBetween(sizes.padding, SMALL_EXAMPLE_PADDING_PX, share)}px`;
+    // The box's corners are rounder on mobile: with less room at the sides they would cut the sample
+    if (isMobile) itemEl.style.paddingInline = isFull ? "" : `${sizes.paddingInline}px`;
     if (headingEl) {
       Object.assign(headingEl.style, {
         height: isFull ? "" : `${sizeBetween(sizes.heading, 0, share)}px`,
@@ -684,6 +711,30 @@ function keepInView(rowEl, shrinkSample) {
       });
     }
     shrinkSample(share);
+  };
+
+  // The end of place on a phone or tablet: only styles that stay the same
+  // while the page scrolls, except at the few points where something switches
+  const placeOnMobile = ({ hasRoom, isOut }) => {
+    const { top, start, way, full } = sizes;
+    const shadows = ["0 var(--size-4-2) var(--size-4-2) 0 var(--settings-background)"];
+    // A phone's title bar is see-through (1.16.2 app.css): the rows that have
+    // passed the example would show behind the title
+    if (isPhone && share === 1) shadows.push(`0 -${top}px 0 0 var(--settings-background)`);
+    Object.assign(groupEl.style, {
+      position: hasRoom ? "sticky" : "",
+      top: hasRoom ? `${share === 0 ? top - way : top}px` : "",
+      opacity: isOut ? "0" : "",
+      visibility: isOut ? "hidden" : "",
+      transition: `opacity ${MOBILE_FADE_MS}ms, visibility ${MOBILE_FADE_MS}ms`,
+      zIndex: hasRoom ? "1" : "",
+      backgroundColor: hasRoom ? "var(--settings-background)" : "",
+      boxShadow: hasRoom ? shadows.join(", ") : "",
+    });
+    if (pageEl.scrollTop < start) return;
+    // The full example passes under the title bar; the small one lies over the bar's shadow
+    if (titleBarEl) titleBarEl.style.zIndex = share === 0 || isPhone ? "2" : "";
+    if (!isOut) pageEl.style.scrollPaddingTop = hasRoom ? `${top + full - way}px` : "";
   };
 
   // ms: the time since the last step of a glide; without it, straight to the
@@ -697,7 +748,11 @@ function keepInView(rowEl, shrinkSample) {
     const { top, start, way, full, gap } = sizes;
     const small = full - way;
     const hasRoom = pageEl.clientHeight - top - small >= ROOM_UNDER_EXAMPLE_PX;
-    const goal = hasRoom && way > 0 ? Math.min(1, Math.max(0, (pageEl.scrollTop - start) / way)) : 0;
+    const scrolled = pageEl.scrollTop - start; // since the example reached the title bar
+    let goal = hasRoom && way > 0 ? Math.min(1, Math.max(0, scrolled / way)) : 0;
+    // One of the two sizes; back to the full one a little later, so a finger
+    // resting at that point does not switch it to and fro
+    if (isMobile) goal = goal > 0 && scrolled >= way - (share === 1 ? MOBILE_SWITCH_BACK_PX : 1) ? 1 : 0;
     const newShare = glided(share, goal);
     // Too much room first: with too little for a moment, a page near its end is
     // scrolled back by the browser
@@ -708,14 +763,20 @@ function keepInView(rowEl, shrinkSample) {
        example gave up. Set before the page's length is read below */
     groupEl.style.marginBottom = share > 0 ? `${full - sizes.height + gap}px` : "";
     const next = nextEnd();
-    const overlap = hasRoom ? Math.max(0, top + sizes.height - next.top) : 0;
+    // On mobile the full example, too, shows only the height of the small one once it sticks
+    const shownHeight = isMobile ? small : sizes.height;
+    const overlap = hasRoom ? Math.max(0, top + shownHeight - next.top) : 0;
     // The last settings of a page cannot come up to the example: they count as
     // reached at the page's end
     const scrollLeft = pageEl.scrollHeight - pageEl.clientHeight - pageEl.scrollTop;
     const isAtLast = next.top < Infinity && scrollLeft <= PAGE_END_PX && pageEl.scrollTop > start && share === goal;
     const goneGoal = !next.isExample && hasRoom && (overlap > 0 || isAtLast) ? 1 : 0;
     gone = glided(gone, goneGoal);
-    const pushed = next.isExample ? overlap : gone * sizes.height; // px it is moved up
+    const pushed = next.isExample ? overlap : gone * shownHeight; // px it is moved up
+    if (isMobile) {
+      placeOnMobile({ hasRoom, isOut: pushed >= shownHeight });
+      return true;
+    }
     Object.assign(groupEl.style, {
       position: hasRoom ? "sticky" : "",
       top: hasRoom ? `${top - pushed}px` : "",
@@ -761,6 +822,7 @@ function keepInView(rowEl, shrinkSample) {
       full,
       gap: nextEl ? parseFloat(win.getComputedStyle(nextEl).marginTop) || 0 : 0,
       padding: parseFloat(win.getComputedStyle(itemEl).paddingTop) || 0,
+      paddingInline: parseFloat(win.getComputedStyle(itemEl).paddingInlineStart) || 0,
       heading: headingEl?.offsetHeight ?? 0,
       headingGap: headingEl ? parseFloat(win.getComputedStyle(headingEl).marginBottom) || 0 : 0,
       // How far the page is scrolled when the example reaches the title bar
@@ -804,9 +866,16 @@ function keepInView(rowEl, shrinkSample) {
   const askFrame = () => {
     frame ??= win.requestAnimationFrame(glide);
   };
+  const placeAndFade = () => {
+    const oldShare = share;
+    place();
+    const isMotionOk = !win.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (share !== oldShare && isMotionOk) itemEl.animate([{ opacity: 0.2 }, { opacity: 1 }], MOBILE_FADE_MS);
+  };
   // On a scroll, a new size or a changed sample
   const update = () => {
     if (!isAsMeasured()) measure();
+    else if (isMobile) placeAndFade();
     else if (win.matchMedia("(prefers-reduced-motion: reduce)").matches) place();
     else askFrame();
   };
@@ -821,9 +890,10 @@ function keepInView(rowEl, shrinkSample) {
     pageEl.removeEventListener("scroll", update);
     setShare(0);
     groupEl.removeAttribute(STAYING_EXAMPLE);
-    const cleared = ["position", "top", "clipPath", "visibility", "zIndex", "backgroundColor", "boxShadow", "marginBottom"];
+    const cleared = ["position", "top", "clipPath", "visibility", "zIndex", "backgroundColor", "boxShadow", "marginBottom", "opacity", "transition"];
     for (const property of cleared) groupEl.style[property] = "";
     pageEl.style.scrollPaddingTop = "";
+    if (isMobile && titleBarEl) titleBarEl.style.zIndex = "";
   };
   return { update, release };
 }
@@ -1580,7 +1650,8 @@ class TweaksSettingTab extends PluginSettingTab {
   // Obsidian prints the value beside the slider (setDisplayFormat, public API since 1.13.0)
   drawSlider(row, slider) {
     this.describeSubRow(row, slider, sliderText(slider, slider.default));
-    row.addSlider((control) =>
+    row.addSlider((control) => {
+      roundSliderThumb(control.sliderEl);
       control
         .setLimits(slider.min, slider.max, slider.step)
         .setValue(this.plugin.settings[slider.key])
@@ -1592,8 +1663,8 @@ class TweaksSettingTab extends PluginSettingTab {
           this.refreshPreview();
           this.refreshResetArrows();
           this.saveSliderSoon();
-        })
-    );
+        });
+    });
     // Beside a long name "6 letters" would break into two lines
     const valueEl = row.controlEl.querySelector(SLIDER_VALUE_SELECTOR);
     if (valueEl) valueEl.style.whiteSpace = "nowrap";
@@ -2424,6 +2495,7 @@ class ColorSettings {
             this.draft.strength = percent;
             this.changed();
           });
+        roundSliderThumb(slider.sliderEl);
       })
     );
   }
